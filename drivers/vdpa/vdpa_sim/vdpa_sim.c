@@ -526,6 +526,7 @@ static int vdpasim_set_map(struct vdpa_device *vdpa, unsigned int asid,
 	u64 start = 0ULL, last = 0ULL - 1;
 	int ret;
 
+	spin_lock(&vdpasim->lock);
 	spin_lock(&vdpasim->iommu_lock);
 	vhost_iotlb_reset(vdpasim->iommu);
 
@@ -537,11 +538,13 @@ static int vdpasim_set_map(struct vdpa_device *vdpa, unsigned int asid,
 			goto err;
 	}
 	spin_unlock(&vdpasim->iommu_lock);
+	spin_unlock(&vdpasim->lock);
 	return 0;
 
 err:
 	vhost_iotlb_reset(vdpasim->iommu);
 	spin_unlock(&vdpasim->iommu_lock);
+	spin_unlock(&vdpasim->lock);
 	return ret;
 }
 
