@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #ifndef _RNPGBEVF_MBX_H_
 #define _RNPGBEVF_MBX_H_
 
 #include "rnpgbevf_vf.h"
 
-#define RNPGBE_VFMAILBOX_SIZE 14 /* 16 32 bit words - 64 bytes */
+#define RNPGBE_VFMAILBOX_SIZE 14 /* 14 32 bit words - 56 bytes */
 #define RNPGBE_ERR_MBX -100
+
+/* max MC hash entries a SET_MULTICAST msg can carry: the first 32 bit word
+ * is the msg header, each of the remaining words packs 2 16 bit hash values
+ */
+#define RNPGBE_VF_MAX_MC_ENTRIES ((RNPGBE_VFMAILBOX_SIZE - 1) * 2)
 
 struct mbx_shm {
 	u32 stat;
@@ -40,7 +45,7 @@ struct mbx_shm {
  * clear to send requests
  */
 #define RNPGBE_VT_MSGINFO_SHIFT 14
-/* bits 23:16 are used for exra info for certain messages */
+/* bits 23:16 are used for extra info for certain messages */
 #define RNPGBE_VT_MSGINFO_MASK (0xFF << RNPGBE_VT_MSGINFO_SHIFT)
 
 /* mailbox API, legacy requests */
