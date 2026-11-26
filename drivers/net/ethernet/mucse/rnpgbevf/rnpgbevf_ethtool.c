@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -61,7 +61,7 @@ static const struct rnpgbevf_stats rnp_gstrings_net_stats[] = {
 #define RNPVF_GLOBAL_STATS_LEN ARRAY_SIZE(rnp_gstrings_net_stats)
 #define RNPVF_HW_STAT(_name, _stat)                                            \
 	{                                                                      \
-		.stat_string = _name,                                          \
+		.stat_string = (_name),                                        \
 		.sizeof_stat = sizeof_field(struct rnpgbevf_adapter, _stat),   \
 		.stat_offset = offsetof(struct rnpgbevf_adapter, _stat)        \
 	}
@@ -100,6 +100,9 @@ struct rnpgbevf_rx_queue_ring_stat {
 	(RNPVF_GLOBAL_STATS_LEN + RNPGBE_QUEUE_STATS_LEN +                     \
 	 RNPVF_HWSTRINGS_STATS_LEN)
 
+/* tx_packets, tx_bytes, rx_packets, rx_bytes per queue. */
+#define RNPVF_PER_QUEUE_BASE_STATS_NUM 4
+
 static const char rnp_gstrings_test[][ETH_GSTRING_LEN] = {
 	"Register test  (offline)", "Link test   (on/offline)"
 };
@@ -113,7 +116,8 @@ enum priv_bits {
 static const char rnpgbevf_priv_flags_strings[][ETH_GSTRING_LEN] = {
 #define RNPVF_FT_PADDING BIT(0)
 #define RNPVF_FCS_ON BIT(1)
-	"ft_padding", "fcs"
+#define RNPVF_VERBOSE_STATISTICS BIT(2)
+	"ft_padding", "fcs", "show_verbose_stats"
 };
 
 #define RNPVF_PRIV_FLAGS_STR_LEN ARRAY_SIZE(rnpgbevf_priv_flags_strings)
@@ -127,10 +131,10 @@ static int rnpgbevf_get_link_ksettings(struct net_device *netdev,
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbevf_hw *hw = &adapter->hw;
 	bool autoneg = false;
-	bool link_up;
-	u32 supported;
 	u32 advertising = 0;
 	u32 link_speed = 0;
+	u32 supported;
+	bool link_up;
 
 	ethtool_convert_link_mode_to_legacy_u32(&supported,
 						cmd->link_modes.supported);
@@ -158,6 +162,8 @@ static int rnpgbevf_get_link_ksettings(struct net_device *netdev,
 		supported |= SUPPORTED_TP;
 		advertising |= ADVERTISED_TP | ADVERTISED_10baseT_Full;
 		cmd->base.port = PORT_TP;
+		break;
+	default:
 		break;
 	}
 
@@ -223,7 +229,7 @@ static int rnpgbevf_get_link_ksettings(struct net_device *netdev,
 	ethtool_convert_legacy_u32_to_link_mode(cmd->link_modes.supported,
 						supported);
 	ethtool_convert_legacy_u32_to_link_mode(cmd->link_modes.advertising,
-						supported);
+						advertising);
 	return 0;
 }
 
@@ -266,18 +272,18 @@ static int rnpgbevf_set_ringparam(struct net_device *netdev,
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbevf_ring *temp_ring;
+	int new_rx_count, new_tx_count;
 	int i, err = 0;
-	u32 new_rx_count, new_tx_count;
 
 	if (ring->rx_mini_pending || ring->rx_jumbo_pending)
 		return -EINVAL;
 
 	new_tx_count =
-		clamp_t(u32, ring->tx_pending, RNPVF_MIN_TXD, RNPVF_MAX_TXD);
+		(int)clamp_t(u32, ring->tx_pending, RNPVF_MIN_TXD, RNPVF_MAX_TXD);
 	new_tx_count = ALIGN(new_tx_count, RNPGBE_REQ_TX_DESCRIPTOR_MULTIPLE);
 
 	new_rx_count =
-		clamp_t(u32, ring->rx_pending, RNPVF_MIN_RXD, RNPVF_MAX_RXD);
+		(int)clamp_t(u32, ring->rx_pending, RNPVF_MIN_RXD, RNPVF_MAX_RXD);
 	new_rx_count = ALIGN(new_rx_count, RNPGBE_REQ_RX_DESCRIPTOR_MULTIPLE);
 
 	if (new_tx_count == adapter->tx_ring_item_count &&
@@ -387,9 +393,7 @@ static void rnpgbevf_get_strings(struct net_device *netdev, u32 stringset,
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	char *p = (char *)data;
-	int i;
-	struct rnpgbevf_ring *ring;
-	u16 queue_idx;
+	unsigned int i;
 
 	switch (stringset) {
 	case ETH_SS_STATS:
@@ -407,103 +411,122 @@ static void rnpgbevf_get_strings(struct net_device *netdev, u32 stringset,
 
 		BUG_ON(RNPVF_NUM_TX_QUEUES != RNPVF_NUM_RX_QUEUES);
 
-		for (i = 0; i < RNPVF_NUM_TX_QUEUES; i++) {
-			/* ====  tx ======== */
-			ring = adapter->tx_ring[i];
-			queue_idx = ring->rnpgbevf_queue_idx;
-			sprintf(p, "\n     queue%u_tx_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_bytes", i);
-			p += ETH_GSTRING_LEN;
+		if (adapter->priv_flags & RNPVF_PRIV_FLAG_VERBOSE_STATISTICS) {
+			for (i = 0; i < RNPVF_NUM_TX_QUEUES; i++) {
+				/* ====  tx ======== */
+				sprintf(p, "queue%u_tx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_bytes", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_tx_restart", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_busy", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_done_old", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_clean_desc", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_poll_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_irq_more", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_restart", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_busy", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_done_old", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_clean_desc", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_poll_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_irq_more", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_tx_hw_head", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_hw_tail", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_sw_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_added_vlan_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_irq_miss", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_equal_count", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_hw_head", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_hw_tail", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_sw_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_added_vlan_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_irq_miss", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_equal_count", i);
+				p += ETH_GSTRING_LEN;
 
-			/* ====  rx ======== */
-			ring = adapter->rx_ring[i];
-			queue_idx = ring->rnpgbevf_queue_idx;
-			sprintf(p, "\n     queue%u_rx_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_bytes", i);
-			p += ETH_GSTRING_LEN;
+				/* ====  rx ======== */
+				sprintf(p, "queue%u_rx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_bytes", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_driver_drop_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_rsc", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_rsc_flush", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_non_eop_descs", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_page_failed", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_buff_failed", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_page", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_csum_err", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_csum_good", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_poll_again_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_poll_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_rm_vlan_packets", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_driver_drop_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rsc", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rsc_flush", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_non_eop_descs", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_page_failed", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_buff_failed", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_page", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_csum_err", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_csum_good", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_poll_again_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_poll_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rm_vlan_packets", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_hw_head", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_hw_tail", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_sw_next_to_use", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_irq_miss", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_equal_count", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_hw_head", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_hw_tail", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_sw_next_to_use", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_irq_miss", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_equal_count", i);
+				p += ETH_GSTRING_LEN;
+			}
+		} else {
+			for (i = 0; i < RNPVF_NUM_TX_QUEUES; i++) {
+				sprintf(p, "queue%u_tx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_bytes", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_bytes", i);
+				p += ETH_GSTRING_LEN;
+			}
 		}
 		break;
 	case ETH_SS_PRIV_FLAGS:
 		memcpy(data, rnpgbevf_priv_flags_strings,
 		       RNPVF_PRIV_FLAGS_STR_LEN * ETH_GSTRING_LEN);
 		break;
+	default:
+		break;
 	}
 }
 
 static int rnpgbevf_get_sset_count(struct net_device *netdev, int sset)
 {
+	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
+
 	switch (sset) {
 	/* now we don't support test */
 	case ETH_SS_STATS:
-		return RNPVF_STATS_LEN;
+		if (adapter->priv_flags & RNPVF_PRIV_FLAG_VERBOSE_STATISTICS)
+			return RNPVF_STATS_LEN;
+		else
+			return RNPVF_GLOBAL_STATS_LEN +
+			       RNPVF_HWSTRINGS_STATS_LEN +
+			       RNPVF_NUM_TX_QUEUES *
+				       RNPVF_PER_QUEUE_BASE_STATS_NUM;
 	case ETH_SS_PRIV_FLAGS:
 		return RNPVF_PRIV_FLAGS_STR_LEN;
 	default:
@@ -521,8 +544,33 @@ static u32 rnpgbevf_get_priv_flags(struct net_device *netdev)
 		priv_flags |= RNPVF_FT_PADDING;
 	if (adapter->priv_flags & RNPVF_PRIV_FLAG_FCS_ON)
 		priv_flags |= RNPVF_FCS_ON;
+	if (adapter->priv_flags & RNPVF_PRIV_FLAG_VERBOSE_STATISTICS)
+		priv_flags |= RNPVF_VERBOSE_STATISTICS;
 
 	return priv_flags;
+}
+
+static int rnpgbevf_set_priv_flags(struct net_device *netdev, u32 priv_flags)
+{
+	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
+	u32 changed_flags = priv_flags ^ rnpgbevf_get_priv_flags(netdev);
+
+	/* ft_padding and fcs are PF-controlled read-only states; only
+	 * show_verbose_stats is settable from the VF side.
+	 */
+	if (changed_flags & (RNPVF_FT_PADDING | RNPVF_FCS_ON))
+		return -EOPNOTSUPP;
+
+	if (changed_flags & RNPVF_VERBOSE_STATISTICS) {
+		if (priv_flags & RNPVF_VERBOSE_STATISTICS)
+			adapter->priv_flags |=
+				RNPVF_PRIV_FLAG_VERBOSE_STATISTICS;
+		else
+			adapter->priv_flags &=
+				~RNPVF_PRIV_FLAG_VERBOSE_STATISTICS;
+	}
+
+	return 0;
 }
 
 static int rnpgbevf_get_coalesce(struct net_device *netdev,
@@ -564,8 +612,8 @@ static int rnpgbevf_set_coalesce(struct net_device *netdev,
 				 struct kernel_ethtool_coalesce *kernel_coal,
 				 struct netlink_ext_ack *extack)
 {
-	int reset = 0;
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
+	int reset = 0;
 	u32 value;
 	/* we don't support close tx and rx coalesce */
 	if (!(ec->use_adaptive_tx_coalesce) ||
@@ -672,10 +720,10 @@ static void rnpgbevf_get_ethtool_stats(struct net_device *netdev,
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	struct net_device_stats *net_stats = &netdev->stats;
-	struct rnpgbevf_ring *ring;
-	int i = 0, j;
-	char *p = NULL;
 	struct rnpgbevf_hw *hw = &adapter->hw;
+	struct rnpgbevf_ring *ring;
+	char *p = NULL;
+	int i = 0, j;
 
 	rnpgbevf_update_stats(adapter);
 	net_stats->multicast += rd32(hw, RNPVF500_VEB_VFMPRC(0));
@@ -697,123 +745,144 @@ static void rnpgbevf_get_ethtool_stats(struct net_device *netdev,
 
 	BUG_ON(RNPVF_NUM_TX_QUEUES != RNPVF_NUM_RX_QUEUES);
 
-	for (j = 0; j < RNPVF_NUM_TX_QUEUES; j++) {
-		/* ===== tx-ring == */
-		ring = adapter->tx_ring[j];
+	if (adapter->priv_flags & RNPVF_PRIV_FLAG_VERBOSE_STATISTICS) {
+		for (j = 0; j < RNPVF_NUM_TX_QUEUES; j++) {
+			/* ===== tx-ring == */
+			ring = adapter->tx_ring[j];
 
-		if (!ring) {
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
+			if (!ring) {
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				/* rnpgbevf_tx_queue_ring_stat */
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				/* ===== rx-ring == */
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				continue;
+			}
+
+			data[i++] = ring->stats.packets;
+			data[i++] = ring->stats.bytes;
+
+			data[i++] = ring->tx_stats.restart_queue;
+			data[i++] = ring->tx_stats.tx_busy;
+			data[i++] = ring->tx_stats.tx_done_old;
+			data[i++] = ring->tx_stats.clean_desc;
+			data[i++] = ring->tx_stats.poll_count;
+			data[i++] = ring->tx_stats.irq_more_count;
+
 			/* rnpgbevf_tx_queue_ring_stat */
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
+			data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_HEAD);
+			data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_TAIL);
+			data[i++] = ring->next_to_clean;
+			data[i++] = ring->tx_stats.vlan_add;
+			data[i++] = ring->tx_stats.tx_irq_miss;
+			if (ring->tx_stats.tx_next_to_clean == -1)
+				data[i++] = ring->count;
+			else
+				data[i++] = ring->tx_stats.tx_next_to_clean;
+			data[i++] = ring->tx_stats.tx_equal_count;
+
 			/* ===== rx-ring == */
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			continue;
+			ring = adapter->rx_ring[j];
+
+			if (!ring) {
+				/* ===== rx-ring == */
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				data[i++] = 0;
+				continue;
+			}
+
+			data[i++] = ring->stats.packets;
+			data[i++] = ring->stats.bytes;
+			data[i++] = ring->rx_stats.driver_drop_packets;
+			data[i++] = ring->rx_stats.rsc_count;
+			data[i++] = ring->rx_stats.rsc_flush;
+			data[i++] = ring->rx_stats.non_eop_descs;
+			data[i++] = ring->rx_stats.alloc_rx_page_failed;
+			data[i++] = ring->rx_stats.alloc_rx_buff_failed;
+			data[i++] = ring->rx_stats.alloc_rx_page;
+			data[i++] = ring->rx_stats.csum_err;
+			data[i++] = ring->rx_stats.csum_good;
+			data[i++] = ring->rx_stats.poll_again_count;
+			data[i++] = ring->rx_stats.poll_count;
+			data[i++] = ring->rx_stats.vlan_remove;
+			data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_RX_DESC_BUF_HEAD);
+			data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_RX_DESC_BUF_TAIL);
+			data[i++] = ring->next_to_clean;
+			data[i++] = ring->rx_stats.rx_irq_miss;
+			if (ring->rx_stats.rx_next_to_clean == -1)
+				data[i++] = ring->count;
+			else
+				data[i++] = ring->rx_stats.rx_next_to_clean;
+			data[i++] = ring->rx_stats.rx_equal_count;
 		}
-
-		data[i++] = ring->stats.packets;
-		data[i++] = ring->stats.bytes;
-
-		data[i++] = ring->tx_stats.restart_queue;
-		data[i++] = ring->tx_stats.tx_busy;
-		data[i++] = ring->tx_stats.tx_done_old;
-		data[i++] = ring->tx_stats.clean_desc;
-		data[i++] = ring->tx_stats.poll_count;
-		data[i++] = ring->tx_stats.irq_more_count;
-
-		/* rnpgbevf_tx_queue_ring_stat */
-		data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_HEAD);
-		data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_TAIL);
-		data[i++] = ring->next_to_clean;
-		data[i++] = ring->tx_stats.vlan_add;
-		data[i++] = ring->tx_stats.tx_irq_miss;
-		if (ring->tx_stats.tx_next_to_clean == -1)
-			data[i++] = ring->count;
-		else
-			data[i++] = ring->tx_stats.tx_next_to_clean;
-		data[i++] = ring->tx_stats.tx_equal_count;
-
-		/* ===== rx-ring == */
-		ring = adapter->rx_ring[j];
-
-		if (!ring) {
-			/* ===== rx-ring == */
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			data[i++] = 0;
-			continue;
+	} else {
+		for (j = 0; j < RNPVF_NUM_TX_QUEUES; j++) {
+			ring = adapter->tx_ring[j];
+			if (!ring) {
+				data[i++] = 0;
+				data[i++] = 0;
+			} else {
+				data[i++] = ring->stats.packets;
+				data[i++] = ring->stats.bytes;
+			}
+			ring = adapter->rx_ring[j];
+			if (!ring) {
+				data[i++] = 0;
+				data[i++] = 0;
+			} else {
+				data[i++] = ring->stats.packets;
+				data[i++] = ring->stats.bytes;
+			}
 		}
-
-		data[i++] = ring->stats.packets;
-		data[i++] = ring->stats.bytes;
-		data[i++] = ring->rx_stats.driver_drop_packets;
-		data[i++] = ring->rx_stats.rsc_count;
-		data[i++] = ring->rx_stats.rsc_flush;
-		data[i++] = ring->rx_stats.non_eop_descs;
-		data[i++] = ring->rx_stats.alloc_rx_page_failed;
-		data[i++] = ring->rx_stats.alloc_rx_buff_failed;
-		data[i++] = ring->rx_stats.alloc_rx_page;
-		data[i++] = ring->rx_stats.csum_err;
-		data[i++] = ring->rx_stats.csum_good;
-		data[i++] = ring->rx_stats.poll_again_count;
-		data[i++] = ring->rx_stats.poll_count;
-		data[i++] = ring->rx_stats.vlan_remove;
-		data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_RX_DESC_BUF_HEAD);
-		data[i++] = ring_rd32(ring, RNPGBE_DMA_REG_RX_DESC_BUF_TAIL);
-		data[i++] = ring->next_to_clean;
-		data[i++] = ring->rx_stats.rx_irq_miss;
-		if (ring->rx_stats.rx_next_to_clean == -1)
-			data[i++] = ring->count;
-		else
-			data[i++] = ring->rx_stats.rx_next_to_clean;
-		data[i++] = ring->rx_stats.rx_equal_count;
 	}
 }
 
@@ -847,7 +916,7 @@ static void rnpgbevf_get_pauseparam(struct net_device *netdev,
 	pause->autoneg = 0;
 	/* vf fixed off */
 	pause->rx_pause = 0;
-	pause->rx_pause = 0;
+	pause->tx_pause = 0;
 }
 
 static void rnpgbevf_set_msglevel(struct net_device *netdev, u32 data)
@@ -864,12 +933,13 @@ static const struct ethtool_ops rnpgbevf_ethtool_ops = {
 	.get_ringparam = rnpgbevf_get_ringparam,
 	.set_ringparam = rnpgbevf_set_ringparam,
 	.get_strings = rnpgbevf_get_strings,
-	/* vf juset get status */
+	/* vf just get status */
 	.get_pauseparam = rnpgbevf_get_pauseparam,
 	.get_msglevel = rnpgbevf_get_msglevel,
 	.set_msglevel = rnpgbevf_set_msglevel,
 	.get_sset_count = rnpgbevf_get_sset_count,
 	.get_priv_flags = rnpgbevf_get_priv_flags,
+	.set_priv_flags = rnpgbevf_set_priv_flags,
 	.get_ethtool_stats = rnpgbevf_get_ethtool_stats,
 	.get_coalesce = rnpgbevf_get_coalesce,
 	.set_coalesce = rnpgbevf_set_coalesce,

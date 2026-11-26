@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #include "rnpgbevf_vf.h"
 #include "rnpgbevf.h"
@@ -37,7 +37,7 @@ static int rnpgbevf_get_mtu(struct rnpgbevf_hw *hw)
 
 	msgbuf[0] &= ~RNPGBE_VT_MSGTYPE_CTS;
 
-	/* if nacked the address was rejected, use "perm_addr" */
+	/* if nacked the mtu was rejected, use default */
 	if (!ret_val &&
 	    (msgbuf[0] == (RNPGBE_VF_GET_MTU | RNPGBE_VT_MSGTYPE_NACK))) {
 		/* get mtu failed */
@@ -65,7 +65,7 @@ static int rnpgbevf_set_mtu(struct rnpgbevf_hw *hw, int mtu)
 
 	msgbuf[0] &= ~RNPGBE_VT_MSGTYPE_CTS;
 
-	/* if nacked the address was rejected, use "perm_addr" */
+	/* if nacked the mtu was rejected, use default */
 	if (!ret_val &&
 	    (msgbuf[0] == (RNPGBE_VF_SET_MTU | RNPGBE_VT_MSGTYPE_NACK))) {
 		/* set mtu failed */
@@ -144,18 +144,18 @@ static s32 rnpgbevf_init_hw_vf(struct rnpgbevf_hw *hw)
  *  rnpgbevf_reset_hw_vf - Performs hardware reset
  *  @hw: pointer to hardware structure
  *
- *  Resets the hardware by resetting the transmit and receive units, masks and
- *  clears all interrupts.
+ *  Resets the hardware. Masks and clears all interrupts.
  **/
 static s32 rnpgbevf_reset_hw_vf(struct rnpgbevf_hw *hw)
 {
-	struct rnp_mbx_info *mbx = &hw->mbx;
 	struct rnpgbevf_adapter *adapter = hw->back;
+	struct device *dev = &adapter->pdev->dev;
 	s32 ret_val = RNPGBE_ERR_INVALID_MAC_ADDR;
 	u32 msgbuf[RNPGBE_VF_PERMADDR_MSG_LEN];
+	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 *addr = (u8 *)(&msgbuf[1]);
-	u32 vlan;
 	int try_cnt = 10;
+	u32 vlan;
 
 	/* Call adapter stop to disable tx/rx and clear interrupts */
 	hw->mac.ops.stop_adapter(hw);
@@ -169,7 +169,7 @@ static s32 rnpgbevf_reset_hw_vf(struct rnpgbevf_hw *hw)
 	while (try_cnt--) {
 		msgbuf[0] = RNPGBE_VF_RESET;
 		mbx->ops.write_posted(hw, msgbuf, 1, false);
-		/* ack write back maybe too fast */
+		/* ack write-back may be too fast */
 		mdelay(20);
 
 		/* set our "perm_addr" based on info provided by PF */
@@ -181,7 +181,7 @@ static s32 rnpgbevf_reset_hw_vf(struct rnpgbevf_hw *hw)
 			break;
 	}
 	if (ret_val) {
-		dev_info(&hw->pdev->dev, "echo vf reset timeout\n");
+		dev_info(&hw->pdev->dev, "VF reset timeout\n");
 		return ret_val;
 	}
 
@@ -231,12 +231,12 @@ static s32 rnpgbevf_reset_hw_vf(struct rnpgbevf_hw *hw)
 
 	hw->usecstocount = msgbuf[RNPGBE_VF_AXI_MHZ];
 
-	DPRINTK(PROBE, INFO, "dma_version:%x vlan %d\n", hw->mac.dma_version,
+	dev_dbg(dev, "dma_version:%x vlan %d\n", hw->mac.dma_version,
 		adapter->vf_vlan);
-	DPRINTK(PROBE, INFO, "axi:%x\n", hw->usecstocount);
-	DPRINTK(PROBE, INFO, "firmware :%x\n", hw->fw_version);
-	DPRINTK(PROBE, INFO, "link speed :%x\n", hw->speed);
-	DPRINTK(PROBE, INFO, "link status :%s\n", hw->link ? "up" : "down");
+	dev_dbg(dev, "axi:%x\n", hw->usecstocount);
+	dev_dbg(dev, "firmware :%x\n", hw->fw_version);
+	dev_dbg(dev, "link speed :%x\n", hw->speed);
+	dev_dbg(dev, "link status :%s\n", hw->link ? "up" : "down");
 	hw->pf_feature = msgbuf[RNPGBE_VF_FEATURE];
 
 	return 0;
@@ -255,7 +255,7 @@ static s32 rnpgbevf_stop_hw_vf(struct rnpgbevf_hw *hw)
 {
 	struct rnpgbevf_adapter *adapter = hw->back;
 	struct rnpgbevf_ring *ring;
-	u16 i;
+	int i;
 
 	/*
 	 * Set the adapter_stopped flag so other driver functions stop touching
@@ -263,7 +263,7 @@ static s32 rnpgbevf_stop_hw_vf(struct rnpgbevf_hw *hw)
 	 */
 	hw->adapter_stopped = true;
 
-	/* Disable the receive unit by stopped each queue */
+	/* Disable the receive unit by stopping each queue */
 	for (i = 0; i < adapter->num_rx_queues; i++) {
 		ring = adapter->rx_ring[i];
 		ring_wr32(ring, RNPGBE_DMA_RX_START, 0);
@@ -340,7 +340,7 @@ static s32 rnpgbevf_get_mac_addr_vf(struct rnpgbevf_hw *hw, u8 *mac_addr)
 	memset(msgbuf, 0, sizeof(msgbuf));
 	/*
 	 * If index is one then this is the start of a new list and needs
-	 * indication to the PF so it can do it's own list management.
+	 * indication to the PF so it can do its own list management.
 	 * If it is zero then that tells the PF to just clear all of
 	 * this VF's macvlans and there is no new list.
 	 */
@@ -352,10 +352,12 @@ static s32 rnpgbevf_get_mac_addr_vf(struct rnpgbevf_hw *hw, u8 *mac_addr)
 
 	msgbuf[0] &= ~RNPGBE_VT_MSGTYPE_CTS;
 
-	if (!ret_val)
-		if (msgbuf[0] ==
-		    (RNPGBE_VF_GET_MACVLAN | RNPGBE_VT_MSGTYPE_NACK))
-			ret_val = -ENOMEM;
+	if (ret_val)
+		return ret_val;
+
+	if (msgbuf[0] ==
+	    (RNPGBE_VF_GET_MACVLAN | RNPGBE_VT_MSGTYPE_NACK))
+		return -ENOMEM;
 
 	memcpy(mac_addr, msg_addr, 6);
 
@@ -363,7 +365,7 @@ static s32 rnpgbevf_get_mac_addr_vf(struct rnpgbevf_hw *hw, u8 *mac_addr)
 }
 
 /**
- *  rnpgbevf_get_queues_vf - Read device MAC address
+ *  rnpgbevf_get_queues_vf - Read device queue configuration
  *  @hw: pointer to the HW structure
  *  @mac_addr: pointer to storage for retrieved MAC address
  **/
@@ -385,9 +387,11 @@ static s32 rnpgbevf_get_queues_vf(struct rnpgbevf_hw *hw)
 
 	msgbuf[0] &= ~RNPGBE_VT_MSGTYPE_CTS;
 
-	if (!ret_val)
-		if (msgbuf[0] == (RNPGBE_VF_GET_QUEUE | RNPGBE_VT_MSGTYPE_NACK))
-			ret_val = -ENOMEM;
+	if (ret_val)
+		return ret_val;
+
+	if (msgbuf[0] == (RNPGBE_VF_GET_QUEUE | RNPGBE_VT_MSGTYPE_NACK))
+		return -ENOMEM;
 #define MSG_TX_NUM_WORD 1
 #define MSG_RX_NUM_WORD 2
 #define MSG_RING_BASE_WORD 5
@@ -412,7 +416,7 @@ static s32 rnpgbevf_set_uc_addr_vf(struct rnpgbevf_hw *hw, u32 index, u8 *addr)
 	memset(msgbuf, 0, sizeof(msgbuf));
 	/*
 	 * If index is one then this is the start of a new list and needs
-	 * indication to the PF so it can do it's own list management.
+	 * indication to the PF so it can do its own list management.
 	 * If it is zero then that tells the PF to just clear all of
 	 * this VF's macvlans and there is no new list.
 	 */
@@ -472,9 +476,9 @@ static s32 rnpgbevf_set_rar_vf(struct rnpgbevf_hw *hw, u32 index, u8 *addr,
 static void rnpgbevf_write_msg_read_ack(struct rnpgbevf_hw *hw, u32 *msg,
 					u16 size)
 {
+	struct rnp_mbx_info *mbx = &hw->mbx;
 	u32 retmsg[RNPGBE_VFMAILBOX_SIZE];
 	s32 retval;
-	struct rnp_mbx_info *mbx = &hw->mbx;
 
 	retval = mbx->ops.write_posted(hw, msg, size, false);
 	if (!retval)
@@ -496,6 +500,7 @@ static u8 *rnpgbevf_addr_list_itr(struct rnpgbevf_hw __maybe_unused *hw,
 	} else {
 		*mc_addr_ptr = NULL;
 	}
+
 	return addr;
 }
 
@@ -512,30 +517,28 @@ static s32 rnpgbevf_update_mc_addr_list_vf(struct rnpgbevf_hw *hw,
 	struct netdev_hw_addr *ha;
 	u32 msgbuf[RNPGBE_VFMAILBOX_SIZE];
 	u16 *vector_list = (u16 *)&msgbuf[1];
-	u32 cnt, i;
-	int addr_count = 0;
 	u8 *addr_list = NULL;
+	u32 cnt, i;
 
-	/* Each entry in the list uses 1 16 bit word.  We have 30
-	 * 16 bit words available in our HW msg buffer (minus 1 for the
-	 * msg type).  That's 30 hash values if we pack 'em right.  If
-	 * there are more than 30 MC addresses to add then punt the
-	 * extras for now and then add code to handle more than 30 later.
-	 * It would be unusual for a server to request that many multi-cast
-	 * addresses except for in large enterprise network environments.
+	/* Each entry in the list uses 1 16 bit word, packed 2 per 32 bit
+	 * mailbox word after the msg header.  If there are more MC addresses
+	 * than RNPGBE_VF_MAX_MC_ENTRIES, punt the extras for now.
 	 */
 
+	memset(msgbuf, 0, sizeof(msgbuf));
 	cnt = netdev_mc_count(netdev);
-	if (cnt > 30)
-		cnt = 30;
+	if (cnt > RNPGBE_VF_MAX_MC_ENTRIES)
+		cnt = RNPGBE_VF_MAX_MC_ENTRIES;
 	msgbuf[0] = RNPGBE_VF_SET_MULTICAST;
 	msgbuf[0] |= cnt << RNPGBE_VT_MSGINFO_SHIFT;
 
-	addr_count = netdev_mc_count(netdev);
+	if (cnt) {
+		ha = list_first_entry(&netdev->mc.list, struct netdev_hw_addr,
+				      list);
+		addr_list = ha->addr;
+	}
 
-	ha = list_first_entry(&netdev->mc.list, struct netdev_hw_addr, list);
-	addr_list = ha->addr;
-	for (i = 0; i < addr_count; i++)
+	for (i = 0; i < cnt; i++)
 		vector_list[i] = rnpgbevf_mta_vector(hw, rnpgbevf_addr_list_itr(hw, &addr_list));
 
 	rnpgbevf_write_msg_read_ack(hw, msgbuf, RNPGBE_VFMAILBOX_SIZE);
@@ -587,8 +590,8 @@ mbx_err:
 
 static s32 rnpgbevf_set_vlan_strip(struct rnpgbevf_hw *hw, bool vlan_on)
 {
-	struct rnp_mbx_info *mbx = &hw->mbx;
 	struct rnpgbevf_adapter *adapter = (struct rnpgbevf_adapter *)hw->back;
+	struct rnp_mbx_info *mbx = &hw->mbx;
 	u32 msgbuf[4];
 	s32 err;
 	int i;
@@ -645,7 +648,7 @@ static s32 rnpgbevf_setup_mac_link_vf(struct rnpgbevf_hw *hw,
  *  rnpgbevf_check_mac_link_vf - Get link/speed status
  *  @hw: pointer to hardware structure
  *  @speed: pointer to link speed
- *  @link_up: true is link is up, false otherwise
+ *  @link_up: true if link is up, false otherwise
  *  @autoneg_wait_to_complete: true when waiting for completion is needed
  *
  *  Reads the links register to determine if link is up and the current speed

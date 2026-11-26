@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #include "rnpgbevf_mbx.h"
 #include "rnpgbevf.h"
-
-struct counter {
-	union {
-		struct {
-			unsigned short pf_req;
-			unsigned short pf_ack;
-		};
-		struct {
-			unsigned short cpu_req;
-			unsigned short cpu_ack;
-		};
-	};
-	unsigned short vf_req;
-	unsigned short vf_ack;
-} __packed;
 
 static s32 rnpgbevf_poll_for_msg(struct rnpgbevf_hw *hw, bool to_cm3);
 static s32 rnpgbevf_poll_for_ack(struct rnpgbevf_hw *hw, bool to_cm3);
@@ -82,7 +67,7 @@ out:
  *  @size: Length of buffer
  *
  *  returns 0 if it successfully copied message into the buffer and
- *  received an ack to that message within delay * timeout period
+ *  received an ack to that message within the timeout period
  **/
 static s32 rnpgbevf_write_posted_mbx(struct rnpgbevf_hw *hw, u32 *msg, u16 size,
 				     bool to_cm3)
@@ -104,14 +89,14 @@ out:
 	return ret_val;
 }
 
-static inline u16 rnpgbevf_mbx_get_req(struct rnpgbevf_hw *hw, int reg)
+static inline u16 rnpgbevf_mbx_get_req(struct rnpgbevf_hw *hw, u32 reg)
 {
 	/* memory barrier */
 	mb();
 	return mbx_rd32(hw, reg) & 0xffff;
 }
 
-static inline u16 rnpgbevf_mbx_get_ack(struct rnpgbevf_hw *hw, int reg)
+static inline u16 rnpgbevf_mbx_get_ack(struct rnpgbevf_hw *hw, u32 reg)
 {
 	/* memory barrier */
 	mb();
@@ -120,12 +105,12 @@ static inline u16 rnpgbevf_mbx_get_ack(struct rnpgbevf_hw *hw, int reg)
 
 static inline void rnpgbevf_mbx_inc_vfreq(struct rnpgbevf_hw *hw, bool to_cm3)
 {
-	u16 req;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
-	int reg =
+	u32 reg =
 		to_cm3 ? VF2CPU_COUNTER(mbx, vfnum) : VF2PF_COUNTER(mbx, vfnum);
 	u32 v = mbx_rd32(hw, reg);
+	u16 req;
 
 	req = (v & 0xffff);
 	req++;
@@ -141,12 +126,12 @@ static inline void rnpgbevf_mbx_inc_vfreq(struct rnpgbevf_hw *hw, bool to_cm3)
 
 static inline void rnpgbevf_mbx_inc_vfack(struct rnpgbevf_hw *hw, bool to_cm3)
 {
-	u16 ack;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
-	int reg =
+	u32 reg =
 		to_cm3 ? VF2CPU_COUNTER(mbx, vfnum) : VF2PF_COUNTER(mbx, vfnum);
 	u32 v = mbx_rd32(hw, reg);
+	u16 ack;
 
 	ack = (v >> 16) & 0xffff;
 	ack++;
@@ -168,9 +153,9 @@ static inline void rnpgbevf_mbx_inc_vfack(struct rnpgbevf_hw *hw, bool to_cm3)
  **/
 static s32 rnpgbevf_check_for_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 {
-	s32 ret_val = RNPGBE_ERR_MBX;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	s32 ret_val = RNPGBE_ERR_MBX;
 
 	if (to_cm3) {
 		if (rnpgbevf_mbx_get_req(hw, CPU2VF_COUNTER(mbx, vfnum)) !=
@@ -198,7 +183,7 @@ static s32 rnpgbevf_check_for_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 static s32 rnpgbevf_poll_for_msg(struct rnpgbevf_hw *hw, bool to_cm3)
 {
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	int countdown = mbx->timeout;
+	u32 countdown = mbx->timeout;
 
 	while (countdown && mbx->ops.check_for_msg(hw, to_cm3)) {
 		countdown--;
@@ -209,15 +194,15 @@ static s32 rnpgbevf_poll_for_msg(struct rnpgbevf_hw *hw, bool to_cm3)
 }
 
 /**
- *  rnpgbevf_poll_for_ack - Wait for message acknowledgement
+ *  rnpgbevf_poll_for_ack - Wait for message acknowledgment
  *  @hw: pointer to the HW structure
  *
- *  returns 0 if it successfully received a message acknowledgement
+ *  returns 0 if it successfully received a message acknowledgment
  **/
 static s32 rnpgbevf_poll_for_ack(struct rnpgbevf_hw *hw, bool to_cm3)
 {
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	int countdown = mbx->timeout;
+	u32 countdown = mbx->timeout;
 
 	while (countdown && mbx->ops.check_for_ack(hw, to_cm3)) {
 		countdown--;
@@ -227,7 +212,7 @@ static s32 rnpgbevf_poll_for_ack(struct rnpgbevf_hw *hw, bool to_cm3)
 	/* if we failed, all future posted messages fail until reset */
 	if (!countdown) {
 		mbx->timeout = 0;
-		dbg("%s timeout\n", __func__);
+		dev_dbg(&hw->pdev->dev, "%s timeout\n", __func__);
 	}
 
 	return countdown ? 0 : RNPGBE_ERR_MBX;
@@ -243,12 +228,12 @@ static s32 rnpgbevf_check_for_rst_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 {
 	struct rnpgbevf_adapter *adapter = hw->back;
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	s32 ret_val = RNPGBE_ERR_MBX;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	s32 ret_val = RNPGBE_ERR_MBX;
 	u32 DATA_REG = (to_cm3) ? CPU_VF_SHM_DATA(mbx, vfnum) :
 				  PF_VF_SHM_DATA(mbx, vfnum);
-	u32 data;
 	int ret = 1;
+	u32 data;
 
 	ret_val = rnpgbevf_check_for_msg_vf(hw, to_cm3);
 	if (!ret_val) {
@@ -319,8 +304,6 @@ static s32 rnpgbevf_check_for_rst_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 				}
 			}
 		} else if ((data) == RNPGBE_PF_SET_VLAN) {
-			struct rnp_mbx_info *mbx = &hw->mbx;
-
 			data = mbx_rd32(hw, DATA_REG + 4);
 			/* pf set vlan for this vf */
 			adapter->flags |= RNPVF_FLAG_PF_UPDATE_VLAN;
@@ -416,7 +399,9 @@ static s32 rnpgbevf_check_for_rst_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 			}
 		} else if ((data) == RNPGBE_PF_SET_MTU) {
 			data = mbx_rd32(hw, DATA_REG + 4);
-			hw->mtu = data;
+			if (data > INT_MAX)
+				return RNPGBE_ERR_MBX;
+			hw->mtu = (int)data;
 			adapter->flags |= RNPVF_FLAG_PF_UPDATE_MTU;
 		} else if ((data) == RNPGBE_PF_SET_RESET) {
 			adapter->flags |= RNPVF_FLAG_PF_RESET;
@@ -436,9 +421,9 @@ static s32 rnpgbevf_check_for_rst_msg_vf(struct rnpgbevf_hw *hw, bool to_cm3)
  **/
 static s32 rnpgbevf_check_for_ack_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 {
-	s32 ret_val = RNPGBE_ERR_MBX;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	s32 ret_val = RNPGBE_ERR_MBX;
 
 	if (to_cm3) {
 		if (rnpgbevf_mbx_get_ack(hw, CPU2VF_COUNTER(mbx, vfnum)) !=
@@ -465,10 +450,10 @@ static s32 rnpgbevf_check_for_ack_vf(struct rnpgbevf_hw *hw, bool to_cm3)
  **/
 static s32 rnpgbevf_obtain_mbx_lock_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 {
-	int try_cnt = 2 * 1000;
+	struct rnpgbevf_adapter *adapter = hw->back;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
-	struct rnpgbevf_adapter *adapter = hw->back;
+	int try_cnt = 2 * 1000;
 	u32 CTRL_REG = (to_cm3) ? VF2CPU_MBOX_CTRL(mbx, vfnum) :
 				  VF2PF_MBOX_CTRL(mbx, vfnum);
 
@@ -498,10 +483,10 @@ static s32 rnpgbevf_obtain_mbx_lock_vf(struct rnpgbevf_hw *hw, bool to_cm3)
 static s32 rnpgbevf_write_mbx_vf(struct rnpgbevf_hw *hw, u32 *msg, u16 size,
 				 bool to_cm3)
 {
-	s32 ret_val;
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	u32 i;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	s32 ret_val;
+	u32 i;
 	u32 DATA_REG = (to_cm3) ? CPU_VF_SHM_DATA(mbx, vfnum) :
 				  PF_VF_SHM_DATA(mbx, vfnum);
 	u32 CTRL_REG = (to_cm3) ? VF2CPU_MBOX_CTRL(mbx, vfnum) :
@@ -553,10 +538,10 @@ out_no_write:
 static s32 rnpgbevf_read_mbx_vf(struct rnpgbevf_hw *hw, u32 *msg, u16 size,
 				bool to_cm3)
 {
-	s32 ret_val = 0;
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	u32 i;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	s32 ret_val = 0;
+	u32 i;
 	u32 BUF_REG = (to_cm3) ? CPU_VF_SHM_DATA(mbx, vfnum) :
 				 PF_VF_SHM_DATA(mbx, vfnum);
 	u32 CTRL_REG = (to_cm3) ? VF2CPU_MBOX_CTRL(mbx, vfnum) :
@@ -596,9 +581,9 @@ out_no_read:
 
 static void rnpgbevf_reset_mbx(struct rnpgbevf_hw *hw)
 {
-	u32 v;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	u32 v;
 
 	/* release vfu */
 	mbx_wr32(hw, VF2CPU_MBOX_CTRL(mbx, vfnum), 0);
@@ -618,7 +603,8 @@ static s32 rnpgbevf_mbx_configure_vf(struct rnpgbevf_hw *hw, int nr_vec,
 				     bool enable)
 {
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	int mbx_vec_reg, vfnum = VFNUM(mbx, hw->vfnum);
+	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	int mbx_vec_reg;
 
 	/* PF --> VF */
 	mbx_vec_reg = PF2VF_MBOX_VEC(mbx, vfnum);
