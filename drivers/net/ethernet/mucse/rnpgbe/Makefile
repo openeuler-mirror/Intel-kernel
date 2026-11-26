@@ -18,6 +18,7 @@ rnpgbe-objs :=   \
 		rnpgbe_param.o \
 		rnpgbe_sysfs.o \
 		rnpgbe_sfc.o \
-		rnpgbe_ptp.o
+		rnpgbe_ptp.o \
+		rnpgbe_uart.o
 
 rnpgbe-$(CONFIG_DEBUG_FS) += rnpgbe_debugfs.o

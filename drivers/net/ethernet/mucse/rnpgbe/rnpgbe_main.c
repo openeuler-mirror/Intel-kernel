@@ -38,6 +38,7 @@
 #include "rnpgbe_sriov.h"
 #include "rnpgbe_ptp.h"
 #include "rnpgbe_ethtool.h"
+#include "rnpgbe_uart.h"
 
 #include <net/xdp_sock_drv.h>
 
@@ -47,8 +48,8 @@
 char rnpgbe_driver_name[] = "rnpgbe";
 static const char rnpgbe_driver_string[] =
 	"mucse 1 Gigabit PCI Express Network Driver";
-#define DRV_VERSION "1.0.10"
-static u32 driver_version = 0x01000a00;
+#define DRV_VERSION "1.2.2.0"
+static u32 driver_version = 0x01020200;
 #include "version.h"
 
 const char rnpgbe_driver_version[] = DRV_VERSION;
@@ -119,6 +120,11 @@ MODULE_AUTHOR("Mucse Corporation, <mucse@mucse.com>");
 MODULE_DESCRIPTION("Mucse(R) 1 Gigabit PCI Express Network Driver");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(DRV_VERSION);
+MODULE_FIRMWARE("n210_driver_update.bin");
+
+bool ncsi_need_reset;
+module_param(ncsi_need_reset, bool, 0000);
+MODULE_PARM_DESC(ncsi_need_reset, "ncsi need reset, default is off");
 
 static struct workqueue_struct *rnpgbe_wq;
 
@@ -242,10 +248,10 @@ static void rnpgbe_set_ring_vector(struct rnpgbe_adapter *adapter,
 	data |= (rnpgbe_msix_vector << 8);
 	data |= (rnpgbe_msix_vector << 0);
 
-	DPRINTK(IFUP, INFO,
-		"Set Ring-Vector queue:%d (reg:0x%x) <-- Rx-MSIX:%d, Tx-MSIX:%d\n",
-		rnpgbe_queue, RING_VECTOR(rnpgbe_queue), rnpgbe_msix_vector,
-		rnpgbe_msix_vector);
+	netdev_dbg(adapter->netdev,
+		   "Set Ring-Vector queue:%d (reg:0x%x) <-- Rx-MSIX:%d, Tx-MSIX:%d\n",
+		   rnpgbe_queue, RING_VECTOR(rnpgbe_queue), rnpgbe_msix_vector,
+		   rnpgbe_msix_vector);
 
 	rnpgbe_wr_reg(hw->ring_msix_base + RING_VECTOR(rnpgbe_queue), data);
 }
@@ -329,7 +335,8 @@ static void rnpgbe_tx_timeout_reset(struct rnpgbe_adapter *adapter)
 	/* Do the reset outside of interrupt context */
 	if (!test_bit(__RNP_DOWN, &adapter->state)) {
 		adapter->flags2 |= RNP_FLAG2_RESET_REQUESTED;
-		e_warn(drv, "initiating reset due to tx timeout\n");
+		netdev_warn(adapter->netdev,
+			    "initiating reset due to tx timeout\n");
 		rnpgbe_service_event_schedule(adapter);
 	}
 }
@@ -471,9 +478,11 @@ static bool rnpgbe_clean_tx_irq(struct rnpgbe_q_vector *q_vector,
 		/* update budget accounting */
 		budget--;
 	} while (likely(budget > 0));
-
+//#ifdef NO_BQL_TEST
+//#else
 	netdev_tx_completed_queue(txring_txq(tx_ring), total_packets,
 				  total_bytes);
+//#endif
 	i += tx_ring->count;
 	tx_ring->next_to_clean = i;
 	u64_stats_update_begin(&tx_ring->syncp);
@@ -627,14 +636,16 @@ static inline int rnpgbe_skb_pad(void)
  * This function checks the ring, descriptor, and packet information in
  * order to populate the hash, checksum, VLAN, timestamp, protocol, and
  * other fields within the skb.
+ * Returns the updated skb, or NULL if VLAN insertion freed it on failure.
  **/
-static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
-				      union rnpgbe_rx_desc *rx_desc,
-				      struct sk_buff *skb)
+static struct sk_buff *
+rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
+			  union rnpgbe_rx_desc *rx_desc, struct sk_buff *skb)
 {
 	struct net_device *dev = rx_ring->netdev;
 	struct rnpgbe_adapter *adapter;
 	struct rnpgbe_hw *hw;
+	bool vlan_rx_enabled;
 
 	adapter = netdev_priv(dev);
 	hw = &adapter->hw;
@@ -669,7 +680,7 @@ static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
 			if (veth->h_vlan_proto != vlan_tci)
 				goto skip_vlan;
 
-			if ((veth->h_vlan_TCI & 0xfff) != htons(adapter->stags_vid))
+			if ((veth->h_vlan_TCI & htons(0xfff)) != htons(adapter->stags_vid))
 				goto skip_vlan;
 
 			memcpy(header, data, ETH_ALEN + ETH_ALEN);
@@ -680,8 +691,9 @@ static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
 		}
 	}
 
-	if (((dev->features & NETIF_F_HW_VLAN_CTAG_RX) ||
-	    (dev->features & NETIF_F_HW_VLAN_STAG_RX)) &&
+	vlan_rx_enabled = dev->features & NETIF_F_HW_VLAN_CTAG_RX;
+	vlan_rx_enabled |= !!(dev->features & NETIF_F_HW_VLAN_STAG_RX);
+	if (vlan_rx_enabled &&
 	    rnpgbe_test_staterr(rx_desc, RNP_RXD_STAT_VLAN_VALID) &&
 	    !ignore_veb_vlan(rx_ring->q_vector->adapter, rx_desc)) {
 		if (rnpgbe_test_ext_cmd(rx_desc, REV_OUTER_VLAN)) {
@@ -718,6 +730,8 @@ static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
 				    vlan_tci == htons(ETH_P_8021Q)) {
 					/* push outer inner */
 					skb = __vlan_hwaccel_push_inside(skb);
+					if (unlikely(!skb))
+						return NULL;
 					__vlan_hwaccel_put_tag(skb, vlan_tci,
 							       vid_outer);
 					/* if not 88a8, push again to avoid kernel crash
@@ -728,6 +742,8 @@ static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
 			} else {
 				/* push outer */
 				skb = __vlan_hwaccel_push_inside(skb);
+				if (unlikely(!skb))
+					return NULL;
 				__vlan_hwaccel_put_tag(skb, vlan_tci,
 						       vid_outer);
 			}
@@ -773,6 +789,7 @@ static void rnpgbe_process_skb_fields(struct rnpgbe_ring *rx_ring,
 skip_vlan:
 	skb_record_rx_queue(skb, rx_ring->queue_index);
 	skb->protocol = eth_type_trans(skb, dev);
+	return skb;
 }
 
 static void rnpgbe_rx_skb(struct rnpgbe_q_vector *q_vector, struct sk_buff *skb)
@@ -796,14 +813,12 @@ static bool rnpgbe_check_csum_error(struct rnpgbe_ring *rx_ring,
 	struct net_device *netdev = rx_ring->netdev;
 
 	if (netdev->features & NETIF_F_RXCSUM) {
-		if (unlikely(rnpgbe_test_staterr(rx_desc,
-						 RNP_RXD_STAT_ERR_MASK))) {
-			rx_debug_printk("rx error: VEB:%s mark:0x%x cmd:0x%x\n",
-					(rx_ring->q_vector->adapter->flags &
-					 RNP_FLAG_SRIOV_ENABLED) ?
-						"On" :
-						"Off",
-					rx_desc->wb.mark, rx_desc->wb.cmd);
+		if (unlikely(rnpgbe_test_staterr(rx_desc, RNP_RXD_STAT_ERR_MASK))) {
+			netdev_dbg(netdev,
+				   "rx error: VEB:%s mark:0x%x cmd:0x%x\n",
+				   (rx_ring->q_vector->adapter->flags & RNP_FLAG_SRIOV_ENABLED) ?
+				   "On" : "Off",
+				   rx_desc->wb.mark, rx_desc->wb.cmd);
 			/* push this packet to stack if in promisc mode */
 			rx_ring->rx_stats.csum_err++;
 
@@ -895,6 +910,7 @@ static bool rnpgbe_alloc_rx_buffers(struct rnpgbe_ring *rx_ring,
 	struct rnpgbe_rx_buffer *bi;
 	bool err = false;
 	u16 bufsz;
+	u16 *data;
 	/* nothing to do */
 	if (!cleaned_count)
 		return err;
@@ -916,11 +932,8 @@ static bool rnpgbe_alloc_rx_buffers(struct rnpgbe_ring *rx_ring,
 			break;
 		}
 
-		{
-			u16 *data = page_address(bi->page) + bi->page_offset;
-
-			*data = CHECK_DATA;
-		}
+		data = page_address(bi->page) + bi->page_offset;
+		*data = MAGIC_NUM;
 
 		dma_sync_single_range_for_device(rx_ring->dev, bi->dma,
 						 bi->page_offset, bufsz,
@@ -981,6 +994,7 @@ static bool rnpgbe_alloc_rx_buffers(struct rnpgbe_ring *rx_ring,
 	struct rnpgbe_rx_buffer *bi;
 	bool err = false;
 	u16 bufsz;
+	u16 *data;
 	/* nothing to do */
 	if (!cleaned_count)
 		return err;
@@ -1047,6 +1061,9 @@ static bool rnpgbe_alloc_rx_buffers(struct rnpgbe_ring *rx_ring,
 
 			page_ref_add(page, USHRT_MAX);
 			bi->pagecnt_bias = USHRT_MAX;
+
+			data = page_address(bi->page) + bi->page_offset;
+			*data = MAGIC_NUM;
 
 			/* sync the buffer for use by the device */
 			dma_sync_single_range_for_device(rx_ring->dev, bi->dma,
@@ -1562,20 +1579,15 @@ rnpgbe_get_rx_buffer(struct rnpgbe_ring *rx_ring, union rnpgbe_rx_desc *rx_desc,
 
 	rx_buffer = &rx_ring->rx_buffer_info[rx_ring->next_to_clean];
 	data = page_address(rx_buffer->page) + rx_buffer->page_offset;
-	prefetchw(rx_buffer->page);
-
-	rx_buf_dump("rx buf",
-		    page_address(rx_buffer->page) + rx_buffer->page_offset,
-		    rx_desc->wb.len);
+	prefetchw(page_address(rx_buffer->page) + rx_buffer->page_offset);
 
 try_sync:
 	/* we are reusing so sync this buffer for CPU use */
 	dma_sync_single_range_for_cpu(rx_ring->dev, rx_buffer->dma, 0, size,
 				      DMA_FROM_DEVICE);
-	if ((*data == CHECK_DATA) && time < 5) {
+	if (*data == MAGIC_NUM && time < 10) {
 		time++;
-		udelay(5);
-		rx_ring->rx_stats.rx_resync++;
+		udelay(1);
 		goto try_sync;
 	}
 	/* skip_sync: */
@@ -1604,13 +1616,9 @@ try_sync:
 				      rx_buffer->page_offset, size,
 				      DMA_FROM_DEVICE);
 
-	rx_buf_dump("rx buf",
-		    page_address(rx_buffer->page) + rx_buffer->page_offset,
-		    rx_desc->wb.len);
-	if ((*data == CHECK_DATA) && time < 4) {
+	if (*data == MAGIC_NUM && time < 10) {
 		time++;
-		udelay(5);
-		rx_ring->rx_stats.rx_resync++;
+		udelay(1);
 		goto try_sync;
 	}
 	// should check data true back
@@ -1796,8 +1804,6 @@ static struct sk_buff *rnpgbe_build_skb(struct rnpgbe_ring *rx_ring,
 					struct xdp_buff *xdp,
 					union rnpgbe_rx_desc *rx_desc)
 {
-	unsigned int metasize = xdp->data - xdp->data_meta;
-	void *va = xdp->data_meta;
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = rnpgbe_rx_pg_size(rx_ring) / 2;
 #else
@@ -1805,6 +1811,8 @@ static struct sk_buff *rnpgbe_build_skb(struct rnpgbe_ring *rx_ring,
 		SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
 		SKB_DATA_ALIGN(xdp->data_end - xdp->data_hard_start);
 #endif
+	unsigned int metasize = xdp->data - xdp->data_meta;
+	void *va = xdp->data_meta;
 	struct sk_buff *skb;
 
 	/* prefetch first cache line of first page */
@@ -1895,11 +1903,6 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 		}
 		rx_desc = RNP_RX_DESC(rx_ring, rx_ring->next_to_clean);
 
-		rx_buf_dump("rx-desc:", rx_desc, sizeof(*rx_desc));
-		rx_debug_printk("  dd set: %s\n",
-				(rx_desc->wb.cmd & RNP_RXD_STAT_DD) ? "Yes" :
-								      "No");
-
 		if (!rnpgbe_test_staterr(rx_desc, RNP_RXD_STAT_DD))
 			break;
 
@@ -1908,9 +1911,6 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 		 * descriptor has been written back
 		 */
 		dma_rmb();
-		rx_debug_printk("queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
-				rx_ring->rnpgbe_queue_idx, rx_ring->next_to_clean,
-				rx_desc->wb.len, rx_ring->next_to_clean);
 
 		/* handle padding */
 		if ((adapter->priv_flags & RNP_PRIV_FLAG_FT_PADDING) &&
@@ -1985,7 +1985,13 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 		total_rx_bytes += skb->len;
 
 		/* populate checksum, timestamp, VLAN, and protocol */
-		rnpgbe_process_skb_fields(rx_ring, rx_desc, skb);
+		skb = rnpgbe_process_skb_fields(rx_ring, rx_desc, skb);
+		if (unlikely(!skb)) {
+			rx_desc->wb.cmd = 0;
+			driver_drop_packets++;
+			total_rx_packets++;
+			continue;
+		}
 
 		/* we should clean it since we used all info in it */
 		rx_desc->wb.cmd = 0;
@@ -2061,17 +2067,8 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 		}
 		rx_desc = RNP_RX_DESC(rx_ring, rx_ring->next_to_clean);
 
-		rx_buf_dump("rx-desc:", rx_desc, sizeof(*rx_desc));
-		rx_debug_printk("  dd set: %s\n",
-				(rx_desc->wb.cmd & RNP_RXD_STAT_DD) ? "Yes" :
-								      "No");
-
 		if (!rnpgbe_test_staterr(rx_desc, RNP_RXD_STAT_DD))
 			break;
-
-		rx_debug_printk("queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
-				rx_ring->rnpgbe_queue_idx, rx_ring->next_to_clean,
-				rx_desc->wb.len, rx_ring->next_to_clean);
 
 		/* This memory barrier is needed to keep us from reading
 		 * any other fields out of the rx_desc until we know the
@@ -2153,7 +2150,13 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 		total_rx_bytes += skb->len;
 
 		/* populate checksum, timestamp, VLAN, and protocol */
-		rnpgbe_process_skb_fields(rx_ring, rx_desc, skb);
+		skb = rnpgbe_process_skb_fields(rx_ring, rx_desc, skb);
+		if (unlikely(!skb)) {
+			rx_desc->wb.cmd = 0;
+			driver_drop_packets++;
+			total_rx_packets++;
+			continue;
+		}
 
 		/* we should clean it since we used all info in it */
 		rx_desc->wb.cmd = 0;
@@ -2180,7 +2183,10 @@ static int rnpgbe_clean_rx_irq(struct rnpgbe_q_vector *q_vector,
 
 	if (total_rx_packets >= budget)
 		rx_ring->rx_stats.poll_again_count++;
-	return fail_alloc ? budget : total_rx_packets;
+	if (fail_alloc)
+		return budget;
+
+	return (int)total_rx_packets;
 }
 #endif
 
@@ -2382,7 +2388,7 @@ static inline void rnpgbe_irq_enable(struct rnpgbe_adapter *adapter)
 static void rnpgbe_lpi_task(struct rnpgbe_adapter *adapter)
 {
 	struct rnpgbe_hw *hw = &adapter->hw;
-	int status;
+	u32 status;
 
 	if (hw->feature_flags & RNP_HW_FEATURE_EEE) {
 		status = hw->ops.get_lpi_status(hw);
@@ -2436,7 +2442,6 @@ int rnpgbe_poll(struct napi_struct *napi, int budget)
 	int per_ring_budget, work_done = 0;
 	bool clean_complete = true;
 	struct rnpgbe_ring *ring;
-	int cleaned_total = 0;
 
 	rnpgbe_for_each_ring(ring, q_vector->tx) {
 		clean_complete = rnpgbe_clean_tx_irq(q_vector, ring, budget);
@@ -2458,7 +2463,6 @@ int rnpgbe_poll(struct napi_struct *napi, int budget)
 			cleaned = rnpgbe_clean_rx_irq(q_vector, ring,
 						      per_ring_budget);
 		work_done += cleaned;
-		cleaned_total += cleaned;
 		if (cleaned >= per_ring_budget)
 			clean_complete = false;
 	}
@@ -2531,8 +2535,11 @@ static void rnpgbe_irq_affinity_release(struct kref *ref)
 
 static irqreturn_t rnpgbe_intr(int irq, void *data)
 {
-	struct rnpgbe_adapter *adapter = data;
-	struct rnpgbe_q_vector *q_vector = adapter->q_vector[0];
+	struct rnpgbe_q_vector *q_vector;
+	struct rnpgbe_adapter *adapter;
+
+	adapter = data;
+	q_vector = adapter->q_vector[0];
 
 	/* disabled interrupts (on this vector) for us */
 	rnpgbe_irq_disable_queues(q_vector);
@@ -2563,8 +2570,8 @@ static int rnpgbe_request_msix_irqs(struct rnpgbe_adapter *adapter)
 	int err;
 	int i;
 
-	DPRINTK(IFUP, INFO, "[%s] num_q_vectors:%d\n", __func__,
-		adapter->num_q_vectors);
+	netdev_dbg(netdev, "[%s] num_q_vectors:%d\n", __func__,
+		   adapter->num_q_vectors);
 
 	for (i = 0; i < adapter->num_q_vectors; i++) {
 		struct rnpgbe_q_vector *q_vector = adapter->q_vector[i];
@@ -2585,9 +2592,9 @@ static int rnpgbe_request_msix_irqs(struct rnpgbe_adapter *adapter)
 		err = request_irq(entry->vector, &rnpgbe_msix_clean_rings, 0,
 				  q_vector->name, q_vector);
 		if (err) {
-			e_err(probe,
-			      "%s:request_irq failed for MSIX interrupt:%d Error: %d\n",
-			      netdev->name, entry->vector, err);
+			netdev_err(netdev,
+				   "%s:request_irq failed for MSIX interrupt:%d Error: %d\n",
+				   netdev->name, entry->vector, err);
 			goto free_queue_irqs;
 		}
 		/* register for affinity change notifications */
@@ -2595,9 +2602,8 @@ static int rnpgbe_request_msix_irqs(struct rnpgbe_adapter *adapter)
 		q_vector->affinity_notify.release = rnpgbe_irq_affinity_release;
 		irq_set_affinity_notifier(entry->vector,
 					  &q_vector->affinity_notify);
-		DPRINTK(IFUP, INFO, "[%s] set %s affinity_mask\n", __func__,
-			q_vector->name);
-
+		netdev_dbg(netdev, "[%s] set %s affinity_mask\n", __func__,
+			   q_vector->name);
 		irq_set_affinity_hint(entry->vector, &q_vector->affinity_mask);
 	}
 
@@ -2634,7 +2640,7 @@ static int rnpgbe_free_msix_irqs(struct rnpgbe_adapter *adapter)
 		irq_set_affinity_notifier(entry->vector, NULL);
 		/* clear the affinity_mask in the IRQ descriptor */
 		irq_set_affinity_hint(entry->vector, NULL);
-		DPRINTK(IFDOWN, INFO, "free irq %s\n", q_vector->name);
+		netdev_dbg(adapter->netdev, "free irq %s\n", q_vector->name);
 		free_irq(entry->vector, q_vector);
 	}
 
@@ -2674,7 +2680,7 @@ static int rnpgbe_request_irq(struct rnpgbe_adapter *adapter)
 	}
 
 	if (err)
-		e_err(probe, "request_irq failed, Error %d\n", err);
+		netdev_err(adapter->netdev, "request_irq failed, Error %d\n", err);
 
 	return err;
 }
@@ -2806,14 +2812,12 @@ void rnpgbe_configure_tx_ring(struct rnpgbe_adapter *adapter,
 			status = ring_rd32(ring, RNP_DMA_TX_READY);
 			usleep_range(100, 200);
 			timeout++;
-			rnpgbe_dbg("wait %d tx ready to 1\n",
-				   ring->rnpgbe_queue_idx);
+			dev_dbg(HW_TO_DEV(hw), "wait %d tx ready to 1\n",
+				ring->rnpgbe_queue_idx);
 		} while ((status != 1) && (timeout < 100));
 
-		if (timeout >= 100) {
-			;
-			rnpgbe_dbg("wait tx ready timeout\n");
-		}
+		if (timeout >= 100)
+			dev_dbg(HW_TO_DEV(hw), "wait tx ready timeout\n");
 
 		ring_wr32(ring, RNP_DMA_TX_START, 1);
 	}
@@ -2827,9 +2831,12 @@ void rnpgbe_configure_tx_ring(struct rnpgbe_adapter *adapter,
  **/
 static void rnpgbe_configure_tx(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
+	struct rnpgbe_dma_info *dma;
+	struct rnpgbe_hw *hw;
 	u32 i, dma_axi_ctl;
+
+	hw = &adapter->hw;
+	dma = &hw->dma;
 
 	/* dma_axi_en.tx_en must be before Tx queues are enabled */
 	dma_axi_ctl = dma_rd32(dma, RNP_DMA_AXI_EN);
@@ -2857,7 +2864,7 @@ void rnpgbe_configure_rx_ring(struct rnpgbe_adapter *adapter,
 	/* disable queue to avoid issues while updating state */
 	rnpgbe_disable_rx_queue(adapter, ring);
 
-	/* set descripts registers*/
+	/* Set descriptor registers. */
 	ring_wr32(ring, RNP_DMA_REG_RX_DESC_BUF_BASE_ADDR_LO, (u32)desc_phy);
 	ring_wr32(ring, RNP_DMA_REG_RX_DESC_BUF_BASE_ADDR_HI,
 		  ((u32)(desc_phy >> 32)) | (hw->pfvfnum << 24));
@@ -2883,20 +2890,11 @@ void rnpgbe_configure_rx_ring(struct rnpgbe_adapter *adapter,
 	ring_wr32(ring, PCI_DMA_REG_RX_SCATTER_LENGTH, 96);
 #endif
 
-	if (adapter->flags & RNP_FLAG_SRIOV_ENABLED) {
-		ring_wr32(ring, RNP_DMA_REG_RX_DESC_FETCH_CTRL,
-			  0 | (TSRN500_RX_DEFAULT_LINE << 0) /* rx-desc-flow */
-				  | (TSRN500_RX_DEFAULT_BURST << 16)
-			  /* max-read-desc-cnt */
-		);
-
-	} else {
-		ring_wr32(ring, RNP_DMA_REG_RX_DESC_FETCH_CTRL,
-			  0 | (TSRN500_RX_DEFAULT_LINE << 0) /* rx-desc-flow */
-				  | (TSRN500_RX_DEFAULT_BURST << 16)
-			  /* max-read-desc-cnt */
-		);
-	}
+	ring_wr32(ring, RNP_DMA_REG_RX_DESC_FETCH_CTRL,
+		  (TSRN500_RX_DEFAULT_LINE << 0) /* rx-desc-flow */
+			  | (TSRN500_RX_DEFAULT_BURST << 16)
+		  /* max-read-desc-cnt */
+	);
 	/* setup rx drop */
 	if (adapter->rx_drop_status & BIT(q_idx)) {
 		ring_wr32(ring, PCI_DMA_REG_RX_DESC_TIMEOUT_TH,
@@ -2919,11 +2917,14 @@ void rnpgbe_configure_rx_ring(struct rnpgbe_adapter *adapter,
 
 static void rnpgbe_configure_virtualization(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
+	struct rnpgbe_dma_info *dma;
+	struct rnpgbe_hw *hw;
 	u64 real_rate = 0;
 	u32 ring, vfnum;
 	int i, vf_ring;
+
+	hw = &adapter->hw;
+	dma = &hw->dma;
 
 	if (!(adapter->flags & RNP_FLAG_SRIOV_ENABLED)) {
 		hw->ops.set_sriov_status(hw, false);
@@ -2950,17 +2951,20 @@ static void rnpgbe_configure_virtualization(struct rnpgbe_adapter *adapter)
 	/* setup vf tx rate setup here */
 	for (i = 0; i < adapter->num_vfs; i++) {
 		vf_ring = rnpgbe_get_vf_ringnum(hw, i, 0);
-		real_rate = (adapter->vfinfo[i].tx_rate * 1024 * 128);
+		real_rate = (u64)adapter->vfinfo[i].tx_rate * 1024 * 128;
 		rnpgbe_setup_ring_maxrate(adapter, vf_ring, real_rate);
 	}
 }
 
 static void rnpgbe_set_rx_buffer_len(struct rnpgbe_adapter *adapter)
 {
-	struct net_device *netdev = adapter->netdev;
-	int max_frame = netdev->mtu + ETH_HLEN + ETH_FCS_LEN * 3;
 	struct rnpgbe_ring *rx_ring;
+	struct net_device *netdev;
+	int max_frame;
 	int i;
+
+	netdev = adapter->netdev;
+	max_frame = netdev->mtu + ETH_HLEN + ETH_FCS_LEN * 3;
 
 	if (max_frame < (ETH_FRAME_LEN + ETH_FCS_LEN))
 		max_frame = (ETH_FRAME_LEN + ETH_FCS_LEN);
@@ -2991,10 +2995,13 @@ static void rnpgbe_set_rx_buffer_len(struct rnpgbe_adapter *adapter)
  **/
 static void rnpgbe_configure_rx(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
-	u32 rxctrl = 0, dma_axi_ctl;
+	struct rnpgbe_dma_info *dma;
+	u32 dma_axi_ctl;
+	struct rnpgbe_hw *hw;
 	int i;
+
+	hw = &adapter->hw;
+	dma = &hw->dma;
 
 	/* set_rx_buffer_len must be called before ring initialization */
 	rnpgbe_set_rx_buffer_len(adapter);
@@ -3007,13 +3014,11 @@ static void rnpgbe_configure_rx(struct rnpgbe_adapter *adapter)
 		rnpgbe_configure_rx_ring(adapter, adapter->rx_ring[i]);
 
 	if (adapter->num_rx_queues > 0) {
-		hw_wr32(hw, RNPGBE_ETH_DEFAULT_RX_RING,
-			adapter->rx_ring[0]->rnpgbe_queue_idx);
+		eth_wr32(&hw->eth, RNPGBE_ETH_DEFAULT_RX_RING,
+			 adapter->rx_ring[0]->rnpgbe_queue_idx);
 	}
 
 	/* enable all receives */
-	rxctrl |= 0;
-
 	dma_axi_ctl = dma_rd32(dma, RNP_DMA_AXI_EN);
 	dma_axi_ctl |= RX_AXI_RW_EN;
 	dma_wr32(dma, RNP_DMA_AXI_EN, dma_axi_ctl);
@@ -3227,9 +3232,12 @@ static void rnpgbe_remove_vlan(struct rnpgbe_adapter *adapter)
 
 static void rnpgbe_restore_vlan(struct rnpgbe_adapter *adapter)
 {
+	struct rnpgbe_eth_info *eth;
+	struct rnpgbe_hw *hw;
 	u16 vid;
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_eth_info *eth = &hw->eth;
+
+	hw = &adapter->hw;
+	eth = &hw->eth;
 
 	/* in stags open, set stags_vid to vlan filter */
 	if (adapter->flags2 & RNP_FLAG2_VLAN_STAGS_ENABLED)
@@ -3473,8 +3481,9 @@ void rnpgbe_reset(struct rnpgbe_adapter *adapter)
 	adapter->flags &= ~RNP_FLAG_NEED_LINK_CONFIG;
 	err = hw->ops.init_hw(hw);
 	if (err) {
-		e_dev_err("init_hw: Hardware Error: err:%d. line:%d\n", err,
-			  __LINE__);
+		dev_err(ADAPTER_TO_DEV(adapter),
+			"init_hw: Hardware Error: err:%d. line:%d\n",
+			err, __LINE__);
 	}
 
 	clear_bit(__RNP_IN_SFP_INIT, &adapter->state);
@@ -3496,8 +3505,8 @@ void rnpgbe_reset(struct rnpgbe_adapter *adapter)
  **/
 static void rnpgbe_clean_rx_ring(struct rnpgbe_ring *rx_ring)
 {
-	u16 i = rx_ring->next_to_clean;
 	struct rnpgbe_rx_buffer *rx_buffer;
+	u16 i = rx_ring->next_to_clean;
 
 	if (!rx_ring->rx_buffer_info)
 		return;
@@ -3551,8 +3560,10 @@ next_buffer:
  **/
 static void rnpgbe_clean_rx_ring(struct rnpgbe_ring *rx_ring)
 {
+	struct rnpgbe_rx_buffer *rx_buffer;
 	u16 i = rx_ring->next_to_clean;
-	struct rnpgbe_rx_buffer *rx_buffer = &rx_ring->rx_buffer_info[i];
+
+	rx_buffer = &rx_ring->rx_buffer_info[i];
 
 	/* Free all the Rx ring sk_buffs */
 	while (i != rx_ring->next_to_alloc) {
@@ -3601,9 +3612,11 @@ static void rnpgbe_clean_rx_ring(struct rnpgbe_ring *rx_ring)
  **/
 static void rnpgbe_clean_tx_ring(struct rnpgbe_ring *tx_ring)
 {
+	struct rnpgbe_tx_buffer *tx_buffer;
 	u16 i = tx_ring->next_to_clean;
-	struct rnpgbe_tx_buffer *tx_buffer = &tx_ring->tx_buffer_info[i];
 	unsigned long size;
+
+	tx_buffer = &tx_ring->tx_buffer_info[i];
 
 	BUG_ON(!tx_ring);
 
@@ -3684,9 +3697,9 @@ static void rnpgbe_clean_all_tx_rings(struct rnpgbe_adapter *adapter)
 
 static void rnpgbe_fdir_filter_exit(struct rnpgbe_adapter *adapter)
 {
-	struct hlist_node *node2;
-	struct rnpgbe_fdir_filter *filter;
 	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_fdir_filter *filter;
+	struct hlist_node *node2;
 
 	spin_lock(&adapter->fdir_perfect_lock);
 
@@ -3711,12 +3724,16 @@ static void rnpgbe_fdir_filter_exit(struct rnpgbe_adapter *adapter)
 
 static void print_status(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_eth_info *eth = &hw->eth;
+	struct rnpgbe_dma_info *dma;
+	struct rnpgbe_eth_info *eth;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	int i;
-	struct rnpgbe_dma_info *dma = &hw->dma;
-	struct net_device *netdev = adapter->netdev;
 
+	netdev = adapter->netdev;
+	hw = &adapter->hw;
+	eth = &hw->eth;
+	dma = &hw->dma;
 	netdev_dbg(netdev, "eth 0x120 %x\n", eth_rd32(eth, 0x120));
 	netdev_dbg(netdev, "eth 0x124 %x\n", eth_rd32(eth, 0x124));
 
@@ -3749,12 +3766,12 @@ static void print_status(struct rnpgbe_adapter *adapter)
 
 void rnpgbe_down(struct rnpgbe_adapter *adapter)
 {
+	bool is_pci_dead = pci_device_check_offline(adapter->pdev);
 	struct net_device *netdev = adapter->netdev;
 	struct rnpgbe_hw *hw = &adapter->hw;
-	int i;
-	int err = 0;
-	bool is_pci_dead = pci_device_check_offline(adapter->pdev);
 	bool is_pci_online = !is_pci_dead;
+	int err = 0;
+	int i;
 	/* signal that we are down to the interrupt handler */
 	set_bit(__RNP_DOWN, &adapter->state);
 
@@ -3770,7 +3787,7 @@ void rnpgbe_down(struct rnpgbe_adapter *adapter)
 		hw->ops.clean_link(hw);
 
 	if (netif_carrier_ok(netdev))
-		e_info(drv, "NIC Link is Down\n");
+		netif_info(adapter, drv, netdev, "NIC Link is Down\n");
 
 	rnpgbe_remove_vlan(adapter);
 
@@ -3800,16 +3817,18 @@ void rnpgbe_down(struct rnpgbe_adapter *adapter)
 					 RNP_DMA_REG_TX_DESC_BUF_TAIL);
 			timeout++;
 			if (timeout >= 100 && timeout < 101) {
-				e_info(drv, "wait ring %d tx done timeout %x %x\n",
-				       i, head, tail);
+				netdev_warn(netdev,
+					    "wait ring %d tx done timeout %x %x\n",
+					    i, head, tail);
 				adapter->priv_flags |=
 					RNP_PRIV_FLGA_TEST_TX_HANG;
 				print_status(adapter);
 				err = 1;
 			}
 			if (timeout >= 200) {
-				e_info(drv, "200 wait tx done timeout %x %x\n",
-				       head, tail);
+				netdev_warn(netdev,
+					    "200 wait tx done timeout %x %x\n",
+					    head, tail);
 				print_status(adapter);
 				break;
 			}
@@ -3890,14 +3909,15 @@ void rnpgbe_down(struct rnpgbe_adapter *adapter)
 static void rnpgbe_tx_timeout(struct net_device *netdev, unsigned int txqueue)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_ring *tx_ring;
+	struct rnpgbe_q_vector *q_vector;
+	u32 head, tail;
 	/* Do the reset outside of interrupt context */
-	int i;
 	bool real_tx_hang = false;
+	int i;
 
-#define TX_TIMEO_LIMIT 16000
 	for (i = 0; i < adapter->num_tx_queues; i++) {
-		struct rnpgbe_ring *tx_ring = adapter->tx_ring[i];
-
+		tx_ring = adapter->tx_ring[i];
 		if (check_for_tx_hang(tx_ring) &&
 		    rnpgbe_check_tx_hang(tx_ring)) {
 			real_tx_hang = true;
@@ -3905,35 +3925,55 @@ static void rnpgbe_tx_timeout(struct net_device *netdev, unsigned int txqueue)
 	}
 
 	if (real_tx_hang) {
-		e_info(drv, "hw real hang!!!!");
+		netdev_warn(netdev, "hw real hang!!!!");
 		/* Do the reset outside of interrupt context */
 		rnpgbe_tx_timeout_reset(adapter);
 	} else {
-		e_info(drv,
-		       "Fake Tx hang detected with timeout of %d seconds\n",
-		       netdev->watchdog_timeo / HZ);
+		netdev_dbg(netdev,
+			   "Fake Tx hang detected with timeout of %d seconds\n",
+			   netdev->watchdog_timeo / HZ);
 		for (i = 0; i < adapter->num_tx_queues; i++) {
-			struct rnpgbe_ring *temp_ring = adapter->tx_ring[i];
-			u32 head, tail;
-			struct rnpgbe_hw *hw = &adapter->hw;
-
-			head = ring_rd32(temp_ring,
+			/* dump message */
+			tx_ring = adapter->tx_ring[i];
+			head = ring_rd32(tx_ring,
 					 RNP_DMA_REG_TX_DESC_BUF_HEAD);
-			tail = ring_rd32(temp_ring,
+			tail = ring_rd32(tx_ring,
 					 RNP_DMA_REG_TX_DESC_BUF_TAIL);
-			e_info(drv, "sw ring %d ---- %d %d\n",
-			       temp_ring->rnpgbe_queue_idx,
-			       temp_ring->next_to_use,
-			       temp_ring->next_to_clean);
-			e_info(drv, "hw ring %d ---- %d %d\n",
-			       temp_ring->rnpgbe_queue_idx, head, tail);
-			e_info(drv, "dma version %d\n",
-			       rnpgbe_rd_reg(hw->hw_addr));
+			netdev_info(netdev, "tx ring %d: ntu %d ntc %d head %d tail %d\n",
+				    tx_ring->rnpgbe_queue_idx,
+				    tx_ring->next_to_use,
+				    tx_ring->next_to_clean, head, tail);
+
+			/* Interrupt register snapshot: compare the stuck ring
+			 * against healthy ones to spot misconfiguration.
+			 */
+			netdev_info(netdev, "ring %d dma: stat 0x%x mask 0x%x trig 0x%x\n",
+				    tx_ring->rnpgbe_queue_idx,
+				    ring_rd32(tx_ring, RNP_DMA_INT_STAT),
+				    ring_rd32(tx_ring, RNP_DMA_INT_MASK),
+				    ring_rd32(tx_ring, RNP_DMA_INT_TRIG));
+
+			/* WAR:if the hardware consumed
+			 * descriptors but the software completion path never
+			 * ran (e.g. a lost TX completion interrupt), force
+			 * NAPI to poll the owning vector. The poll re-checks
+			 * the DD bits, reaps anything completed and wakes the
+			 * queue/BQL. If there is nothing to do, the poll
+			 * completes immediately, so this is always safe.
+			 */
+			if (tx_ring->next_to_use == tx_ring->next_to_clean)
+				continue;
+
+			q_vector = tx_ring->q_vector;
+			if (!q_vector)
+				continue;
+
+			netdev_info(netdev,
+				    "ring %d stuck: force napi_schedule on vector %d\n",
+				    tx_ring->rnpgbe_queue_idx, q_vector->v_idx);
+			napi_schedule(&q_vector->napi);
 		}
 		print_status(adapter);
-		/* fake Tx hang - increase the kernel timeout */
-		if (netdev->watchdog_timeo < TX_TIMEO_LIMIT)
-			netdev->watchdog_timeo *= 2;
 	}
 }
 
@@ -3947,10 +3987,10 @@ static void rnpgbe_tx_timeout(struct net_device *netdev, unsigned int txqueue)
  **/
 static int rnpgbe_sw_init(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
 	struct pci_dev *pdev = adapter->pdev;
-	unsigned int rss = 0, fdir;
+	struct rnpgbe_hw *hw = &adapter->hw;
 	int rss_limit = num_online_cpus();
+	unsigned int rss = 0, fdir;
 	int numa_cpu_count = 0;
 	int node;
 
@@ -4042,7 +4082,7 @@ int rnpgbe_setup_tx_resources(struct rnpgbe_ring *tx_ring,
 	struct device *dev = tx_ring->dev;
 	int orig_node = dev_to_node(dev);
 	int numa_node = NUMA_NO_NODE;
-	int size;
+	size_t size;
 
 	size = sizeof(struct rnpgbe_tx_buffer) * tx_ring->count;
 
@@ -4070,10 +4110,11 @@ int rnpgbe_setup_tx_resources(struct rnpgbe_ring *tx_ring,
 
 	tx_ring->next_to_use = 0;
 	tx_ring->next_to_clean = 0;
-	DPRINTK(IFUP, INFO,
-		"TxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%pad) node:%d\n",
-		tx_ring->rnpgbe_queue_idx, tx_ring->q_vector->v_idx,
-		tx_ring->count, tx_ring->desc, &tx_ring->dma, numa_node);
+	netdev_dbg(adapter->netdev,
+		   "TxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%llx) node:%d\n",
+		   tx_ring->rnpgbe_queue_idx, tx_ring->q_vector->v_idx,
+		   tx_ring->count, tx_ring->desc,
+		   (unsigned long long)tx_ring->dma, numa_node);
 	return 0;
 
 err:
@@ -4098,8 +4139,9 @@ static int rnpgbe_setup_all_tx_resources(struct rnpgbe_adapter *adapter)
 {
 	int i, err = 0;
 
-	tx_dbg("adapter->num_tx_queues:%d, adapter->tx_ring[0]:%p\n",
-	       adapter->num_tx_queues, adapter->tx_ring[0]);
+	netdev_dbg(adapter->netdev,
+		   "adapter->num_tx_queues:%d, adapter->tx_ring[0]:%p\n",
+		   adapter->num_tx_queues, adapter->tx_ring[0]);
 
 	for (i = 0; i < (adapter->num_tx_queues); i++) {
 		BUG_ON(!adapter->tx_ring[i]);
@@ -4107,7 +4149,7 @@ static int rnpgbe_setup_all_tx_resources(struct rnpgbe_adapter *adapter)
 		if (!err)
 			continue;
 
-		e_err(probe, "Allocation for Tx Queue %u failed\n", i);
+		netdev_err(adapter->netdev, "Allocation for Tx Queue %u failed\n", i);
 		goto err_setup_tx;
 	}
 
@@ -4132,7 +4174,7 @@ int rnpgbe_setup_rx_resources(struct rnpgbe_ring *rx_ring,
 	struct device *dev = rx_ring->dev;
 	int orig_node = dev_to_node(dev);
 	int numa_node = NUMA_NO_NODE;
-	int size;
+	size_t size;
 
 	BUG_ON(!rx_ring);
 
@@ -4164,10 +4206,11 @@ int rnpgbe_setup_rx_resources(struct rnpgbe_ring *rx_ring,
 	rx_ring->next_to_clean = 0;
 	rx_ring->next_to_use = 0;
 
-	DPRINTK(IFUP, INFO,
-		"RxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%pad) node:%d\n",
-		rx_ring->rnpgbe_queue_idx, rx_ring->q_vector->v_idx,
-		rx_ring->count, rx_ring->desc, &rx_ring->dma, numa_node);
+	netdev_dbg(adapter->netdev,
+		   "RxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%llx) node:%d\n",
+		   rx_ring->rnpgbe_queue_idx, rx_ring->q_vector->v_idx,
+		   rx_ring->count, rx_ring->desc,
+		   (unsigned long long)rx_ring->dma, numa_node);
 
 	return 0;
 err:
@@ -4201,9 +4244,9 @@ static int rnpgbe_setup_all_rx_resources(struct rnpgbe_adapter *adapter)
 		head = ring_rd32(adapter->rx_ring[i],
 				 RNP_DMA_REG_RX_DESC_BUF_HEAD);
 		if (unlikely(head >= adapter->rx_ring[i]->count)) {
-			dbg("[%s] Ring %d head large than count",
-			    adapter->netdev->name,
-			    adapter->rx_ring[i]->rnpgbe_queue_idx);
+			netdev_dbg(adapter->netdev,
+				   "Ring %d head large than count",
+				   adapter->rx_ring[i]->rnpgbe_queue_idx);
 			adapter->rx_ring[i]->ring_flags |=
 				RNP_RING_FLAG_DELAY_SETUP_RX_LEN;
 			adapter->rx_ring[i]->reset_count =
@@ -4214,7 +4257,7 @@ static int rnpgbe_setup_all_rx_resources(struct rnpgbe_adapter *adapter)
 		if (!err)
 			continue;
 
-		e_err(probe, "Allocation for Rx Queue %u failed\n", i);
+		netdev_err(adapter->netdev, "Allocation for Rx Queue %u failed\n", i);
 		goto err_setup_rx;
 	}
 
@@ -4315,14 +4358,14 @@ static void rnpgbe_free_all_rx_resources(struct rnpgbe_adapter *adapter)
 static int rnpgbe_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
 	int max_frame = new_mtu + ETH_HLEN + ETH_FCS_LEN * 2;
+	struct rnpgbe_hw *hw = &adapter->hw;
 
 	/* MTU < 68 is an error and causes problems on some kernels */
 	if (new_mtu < hw->min_length || max_frame > hw->max_length)
 		return -EINVAL;
 
-	e_info(probe, "changing MTU from %d to %d\n", netdev->mtu, new_mtu);
+	netdev_dbg(netdev, "changing MTU from %d to %d\n", netdev->mtu, new_mtu);
 
 	if (netdev->mtu == new_mtu)
 		return 0;
@@ -4347,12 +4390,16 @@ static int rnpgbe_change_mtu(struct net_device *netdev, int new_mtu)
 __maybe_unused static int rnpgbe_tx_maxrate(struct net_device *netdev,
 					    int queue_index, u32 maxrate)
 {
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_ring *tx_ring = adapter->tx_ring[queue_index];
+	struct rnpgbe_adapter *adapter;
+	struct rnpgbe_ring *tx_ring;
 	u64 real_rate = 0;
 
+	adapter = netdev_priv(netdev);
+	tx_ring = adapter->tx_ring[queue_index];
+
 	adapter->max_rate[queue_index] = maxrate;
-	rnpgbe_dbg("%s: queue:%d maxrate:%d\n", __func__, queue_index, maxrate);
+	netdev_dbg(netdev, "%s: queue:%d maxrate:%d\n",
+		   __func__, queue_index, maxrate);
 	if (!maxrate)
 		return rnpgbe_setup_tx_maxrate(tx_ring,
 					       0, adapter->hw.usecstocount * 100000);
@@ -4382,7 +4429,7 @@ static int rnpgbe_open(struct net_device *netdev)
 	struct rnpgbe_hw *hw = &adapter->hw;
 	int err;
 
-	DPRINTK(IFUP, INFO, "ifup\n");
+	netdev_dbg(netdev, "ifup\n");
 
 	/* disallow open during test */
 	if (test_bit(__RNP_TESTING, &adapter->state))
@@ -4449,7 +4496,7 @@ static int rnpgbe_close(struct net_device *netdev)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 
-	DPRINTK(IFDOWN, INFO, "ifdown\n");
+	netdev_dbg(netdev, "ifdown\n");
 
 	if (module_enable_ptp) {
 		rnpgbe_ptp_unregister(adapter);
@@ -4480,7 +4527,7 @@ static int rnpgbe_resume(struct device *dev)
 	struct rnpgbe_adapter *adapter;
 	struct net_device *netdev;
 	struct rnpgbe_hw *hw;
-	u32 err;
+	int err;
 
 	adapter = pci_get_drvdata(pdev);
 	hw = &adapter->hw;
@@ -4496,7 +4543,7 @@ static int rnpgbe_resume(struct device *dev)
 
 	err = pcim_enable_device(pdev);
 	if (err) {
-		e_dev_err("Cannot enable PCI device from suspend\n");
+		dev_err(&pdev->dev, "Cannot enable PCI device from suspend\n");
 		return err;
 	}
 	pci_set_master(pdev);
@@ -4572,7 +4619,7 @@ static int rnpgbe_thaw(struct device *dev)
 {
 	struct rnpgbe_adapter *adapter = pci_get_drvdata(to_pci_dev(dev));
 	struct net_device *netdev = adapter->netdev;
-	u32 err;
+	int err;
 
 	rtnl_lock();
 	err = rnpgbe_init_interrupt_scheme(adapter);
@@ -4835,8 +4882,17 @@ static void rnpgbe_watchdog_update_link(struct rnpgbe_adapter *adapter)
 		flow_tx = true;
 		break;
 	default:
-		hw_dbg(hw, "Flow control param set incorrectly\n");
+		netdev_dbg(adapter->netdev,
+			   "Flow control param set incorrectly\n");
 	}
+
+	/* fix linkup show */
+	if (link_speed == RNP_LINK_SPEED_1GB_HALF)
+		link_speed = RNP_LINK_SPEED_1GB_FULL;
+	if (link_speed == RNP_LINK_SPEED_100_HALF)
+		link_speed = RNP_LINK_SPEED_100_FULL;
+	if (link_speed == RNP_LINK_SPEED_10_HALF)
+		link_speed = RNP_LINK_SPEED_10_FULL;
 
 	if (adapter->link_up) {
 		if (hw->ops.set_mac_speed)
@@ -4844,8 +4900,9 @@ static void rnpgbe_watchdog_update_link(struct rnpgbe_adapter *adapter)
 		if (hw->ops.set_pause_mode)
 			hw->ops.set_pause_mode(hw);
 
-		e_info(drv, "NIC Link is Up %s, %s Duplex, Flow Control: %s\n",
-		       (link_speed == RNP_LINK_SPEED_1GB_FULL ?
+		netif_info(adapter, drv, adapter->netdev,
+			    "NIC Link is Up %s, %s Duplex, Flow Control: %s\n",
+			    (link_speed == RNP_LINK_SPEED_1GB_FULL ?
 				 "1000 Mbps" :
 				 (link_speed == RNP_LINK_SPEED_100_FULL ?
 				  "100 Mbps" :
@@ -5004,7 +5061,7 @@ static void rnpgbe_watchdog_link_is_down(struct rnpgbe_adapter *adapter)
 	if (!netif_carrier_ok(netdev))
 		return;
 
-	e_info(drv, "NIC Link is Down\n");
+	netif_info(adapter, drv, netdev, "NIC Link is Down\n");
 	netif_carrier_off(netdev);
 	netif_tx_stop_all_queues(netdev);
 	hw->ops.set_mac_rx(hw, false);
@@ -5130,15 +5187,16 @@ static void rnpgbe_reset_subtask(struct rnpgbe_adapter *adapter)
 
 static void rnpgbe_rx_len_reset_subtask(struct rnpgbe_adapter *adapter)
 {
-	int i;
 	struct rnpgbe_ring *rx_ring;
+	int i;
 
 	for (i = 0; i < adapter->num_rx_queues; i++) {
 		rx_ring = adapter->rx_ring[i];
 		if (unlikely(rx_ring->ring_flags &
 			     RNP_RING_FLAG_DO_RESET_RX_LEN)) {
-			dbg("[%s] Rx-ring %d count reset\n",
-			    adapter->netdev->name, rx_ring->rnpgbe_queue_idx);
+			netdev_dbg(adapter->netdev,
+				   "Rx-ring %d count reset\n",
+				   rx_ring->rnpgbe_queue_idx);
 			rnpgbe_rx_ring_reinit(adapter, rx_ring);
 			rx_ring->ring_flags &= (~RNP_RING_FLAG_DO_RESET_RX_LEN);
 		}
@@ -5148,9 +5206,9 @@ static void rnpgbe_rx_len_reset_subtask(struct rnpgbe_adapter *adapter)
 /* just modify rx itr */
 static void rnpgbe_auto_itr_moderation(struct rnpgbe_adapter *adapter)
 {
-	int i;
-	struct rnpgbe_ring *rx_ring;
 	u64 period = (u64)(jiffies - adapter->last_moder_jiffies);
+	struct rnpgbe_ring *rx_ring;
+	int i;
 
 	if (adapter->priv_flags & RNP_PRIV_FLAG_RX_COALESCE)
 		return;
@@ -5274,9 +5332,9 @@ static int rnpgbe_tso(struct rnpgbe_ring *tx_ring,
 		      struct rnpgbe_tx_buffer *first, u32 *mac_ip_len,
 		      u8 *hdr_len, u32 *tx_flags)
 {
-	struct sk_buff *skb = first->skb;
-	struct net_device *netdev = tx_ring->netdev;
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct sk_buff *skb;
 	union {
 		struct iphdr *v4;
 		struct ipv6hdr *v6;
@@ -5292,6 +5350,10 @@ static int rnpgbe_tso(struct rnpgbe_ring *tx_ring,
 	u16 gso_need_pad;
 	u8 *inner_mac;
 	int err;
+
+	netdev = tx_ring->netdev;
+	adapter = netdev_priv(netdev);
+	skb = first->skb;
 
 	if (skb->ip_summed != CHECKSUM_PARTIAL)
 		return 0;
@@ -5334,7 +5396,6 @@ static int rnpgbe_tso(struct rnpgbe_ring *tx_ring,
 		    (SKB_GSO_UDP_TUNNEL | SKB_GSO_UDP_TUNNEL_CSUM)) {
 			*tx_flags |= RNP_TXD_TUNNEL_VXLAN;
 			l4.udp->check = 0;
-			tx_dbg("set outer l4.udp to 0\n");
 		} else {
 			*tx_flags |= RNP_TXD_TUNNEL_NVGRE;
 		}
@@ -5360,29 +5421,24 @@ static int rnpgbe_tso(struct rnpgbe_ring *tx_ring,
 	/* determine offset of inner transport header */
 	l4_offset = l4.hdr - skb->data;
 	paylen = skb->len - l4_offset;
-	tx_dbg("before l4 checksum is %x\n", l4.tcp->check);
 
 	if (skb->csum_offset == offsetof(struct tcphdr, check)) {
-		tx_dbg("tcp before l4 checksum is %x\n", l4.tcp->check);
 		*tx_flags |= RNP_TXD_L4_TYPE_TCP;
 		/* compute length of segmentation header */
 		*hdr_len = (l4.tcp->doff * 4) + l4_offset;
 		csum_replace_by_diff(&l4.tcp->check,
 				     (__force __wsum)htonl(paylen));
+#ifndef RNP_KEEP_TCP_PSH
 		l4.tcp->psh = 0;
-		tx_dbg("tcp l4 checksum is %x\n", l4.tcp->check);
+#endif
 	} else {
-		tx_dbg("paylen is %x\n", paylen);
 		*tx_flags |= RNP_TXD_L4_TYPE_UDP;
 		/* compute length of segmentation header */
-		tx_dbg("udp before l4 checksum is %x\n", l4.udp->check);
 		*hdr_len = sizeof(*l4.udp) + l4_offset;
 		csum_replace_by_diff(&l4.udp->check,
 				     (__force __wsum)htonl(paylen));
-		tx_dbg("udp l4 checksum is %x\n", l4.udp->check);
 	}
 
-	tx_dbg("l4 checksum is %x\n", l4.tcp->check);
 	*mac_ip_len = (l4.hdr - ip.hdr) | ((ip.hdr - inner_mac) << 9);
 
 	/* compute header lengths */
@@ -5423,7 +5479,7 @@ static int rnpgbe_tx_csum(struct rnpgbe_ring *tx_ring,
 			  u32 *tx_flags)
 {
 	struct sk_buff *skb = first->skb;
-	u8 *inner_mac = skb->data;
+	u8 *inner_mac;
 	u8 l4_proto = 0;
 	__be16 frag_off;
 	u8 mac_len = 0;
@@ -5597,10 +5653,8 @@ static int rnpgbe_tx_map(struct rnpgbe_ring *tx_ring,
 		tx_desc->pkt_addr = cpu_to_le64(dma | fun_id);
 
 		while (unlikely(size > RNP_MAX_DATA_PER_TXD)) {
-			tx_desc->vlan_cmd_bsz = build_ctob(tx_flags,
-							   mac_ip_len, RNP_MAX_DATA_PER_TXD);
-			buf_dump_line("tx0  ", __LINE__, tx_desc,
-				      sizeof(*tx_desc));
+			tx_desc->vlan_cmd_bsz = build_ctob(tx_flags, mac_ip_len,
+							   RNP_MAX_DATA_PER_TXD);
 			i++;
 			tx_desc++;
 			if (i == tx_ring->count) {
@@ -5613,11 +5667,9 @@ static int rnpgbe_tx_map(struct rnpgbe_ring *tx_ring,
 			tx_desc->pkt_addr = cpu_to_le64(dma | fun_id);
 		}
 
-		buf_dump_line("tx1  ", __LINE__, tx_desc, sizeof(*tx_desc));
 		if (likely(!data_len))
 			break;
 		tx_desc->vlan_cmd_bsz = build_ctob(tx_flags, mac_ip_len, size);
-		buf_dump_line("tx2  ", __LINE__, tx_desc, sizeof(*tx_desc));
 
 		/* ==== frag== */
 		i++;
@@ -5635,9 +5687,9 @@ static int rnpgbe_tx_map(struct rnpgbe_ring *tx_ring,
 	}
 
 	/* write last descriptor with RS and EOP bits */
-	tx_desc->vlan_cmd_bsz = build_ctob(tx_flags |
-					   RNP_TXD_CMD_EOP | RNP_TXD_CMD_RS, mac_ip_len, size);
-	buf_dump_line("tx3  ", __LINE__, tx_desc, sizeof(*tx_desc));
+	tx_desc->vlan_cmd_bsz = build_ctob(tx_flags | RNP_TXD_CMD_EOP |
+					   RNP_TXD_CMD_RS,
+					   mac_ip_len, size);
 
 	/* set the timestamp */
 	first->time_stamp = jiffies;
@@ -5659,7 +5711,6 @@ static int rnpgbe_tx_map(struct rnpgbe_ring *tx_ring,
 	/* set next_to_watch value indicating a packet is present */
 	first->next_to_watch = tx_desc;
 
-	buf_dump_line("tx4  ", __LINE__, tx_desc, sizeof(*tx_desc));
 	i++;
 	if (i == tx_ring->count)
 		i = 0;
@@ -5707,11 +5758,10 @@ static netdev_tx_t rnpgbe_xmit_frame_ring(struct sk_buff *skb,
 	u8 hdr_len = 0;
 	int tso;
 
-	tx_dbg("=== begin ====\n");
-	tx_dbg("rnp skb:%p, skb->len:%d  headlen:%d, data_len:%d\n", skb,
-	       skb->len, skb_headlen(skb), skb->data_len);
-	tx_dbg("next_to_clean %d, next_to_use %d\n", tx_ring->next_to_clean,
-	       tx_ring->next_to_use);
+	pr_debug("rnpgbe skb:%p, skb->len:%d  headlen:%d, data_len:%d\n"
+		 "next_to_clean %d, next_to_use %d\n",
+		 skb, skb->len, skb_headlen(skb), skb->data_len,
+		 tx_ring->next_to_clean, tx_ring->next_to_use);
 	/*
 	 * need: 1 descriptor per page * PAGE_SIZE/RNP_MAX_DATA_PER_TXD,
 	 *       + 1 desc for skb_headlen/RNP_MAX_DATA_PER_TXD,
@@ -5726,7 +5776,6 @@ static netdev_tx_t rnpgbe_xmit_frame_ring(struct sk_buff *skb,
 		skb_frag_t *frag_temp = &skb_shinfo(skb)->frags[f];
 
 		count += TXD_USE_COUNT(skb_frag_size(frag_temp));
-		tx_dbg(" rnp #%d frag: size:%d\n", f, skb_frag_size(frag_temp));
 	}
 
 	if (rnpgbe_maybe_stop_tx(tx_ring, count + 3)) {
@@ -5778,7 +5827,6 @@ static netdev_tx_t rnpgbe_xmit_frame_ring(struct sk_buff *skb,
 			if (!vhdr)
 				goto out_drop;
 
-			protocol = vhdr->h_vlan_encapsulated_proto;
 			tx_flags |= ntohs(vhdr->h_vlan_TCI);
 			tx_flags |= RNP_TXD_VLAN_VALID;
 		}
@@ -5809,7 +5857,6 @@ static netdev_tx_t rnpgbe_xmit_frame_ring(struct sk_buff *skb,
 			if (!vhdr)
 				goto out_drop;
 
-			protocol = vhdr->h_vlan_encapsulated_proto;
 			tx_flags |= ntohs(vhdr->h_vlan_TCI);
 			tx_flags |= RNP_TXD_VLAN_VALID;
 			ignore_vlan = 1;
@@ -5850,7 +5897,6 @@ static netdev_tx_t rnpgbe_xmit_frame_ring(struct sk_buff *skb,
 	/* need this */
 	rnpgbe_maybe_stop_tx(tx_ring, DESC_NEEDED);
 
-	tx_dbg("=== end ====\n\n\n\n");
 	return NETDEV_TX_OK;
 
 out_drop:
@@ -5972,7 +6018,7 @@ static int rnpgbe_set_mac(struct net_device *netdev, void *p)
 	if (!is_valid_ether_addr(target_addr))
 		return -EADDRNOTAVAIL;
 
-	ether_addr_copy(netdev->dev_addr, target_addr);
+	eth_hw_addr_set(netdev, target_addr);
 	memcpy(hw->mac.addr, addr->sa_data, netdev->addr_len);
 	hw->ops.set_mac(hw, hw->mac.addr, sriov_flag);
 	/* reset veb table */
@@ -5983,9 +6029,9 @@ static int rnpgbe_set_mac(struct net_device *netdev, void *p)
 static int rnpgbe_mdio_read(struct net_device *netdev, int prtad, int devad,
 			    u32 addr, u32 *phy_value)
 {
-	int rc = -EIO;
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbe_hw *hw = &adapter->hw;
+	int rc;
 	u16 value;
 
 	rc = hw->ops.phy_read_reg(hw, addr, 0, &value);
@@ -6386,8 +6432,8 @@ rnpgbe_ndo_bridge_setlink(struct net_device *dev, struct nlmsghdr *nlh,
 			return -EINVAL;
 		}
 
-		e_info(drv, "enabling bridge mode: %s\n",
-		       mode == BRIDGE_MODE_VEPA ? "VEPA" : "VEB");
+		netdev_dbg(dev, "enabling bridge mode: %s\n",
+			   mode == BRIDGE_MODE_VEPA ? "VEPA" : "VEB");
 	}
 
 	return 0;
@@ -6570,8 +6616,8 @@ static void remove_mbx_irq(struct rnpgbe_adapter *adapter)
 
 static int register_mbx_irq(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
 	struct net_device *netdev = adapter->netdev;
+	struct rnpgbe_hw *hw = &adapter->hw;
 	int err = 0;
 
 	if (!adapter->num_other_vectors)
@@ -6587,20 +6633,18 @@ static int register_mbx_irq(struct rnpgbe_adapter *adapter)
 			  rnpgbe_msix_other, 0, netdev->name,
 			  adapter);
 	if (err) {
-		e_err(probe, "request_irq for msix_other failed: %d\n",
-		      err);
+		netdev_err(netdev, "request_irq for msix_other failed: %d\n", err);
 		return err;
 	}
-	hw->mbx.ops.configure(hw,
-			      adapter->msix_entries[0].entry, true);
+	hw->mbx.ops.configure(hw, adapter->msix_entries[0].entry, true);
 	adapter->hw.mbx.other_irq_enabled = true;
 	return 0;
 }
 
 static int rnpgbe_rm_adpater(struct rnpgbe_adapter *adapter)
 {
-	struct net_device *netdev;
 	struct rnpgbe_hw *hw = &adapter->hw;
+	struct net_device *netdev;
 
 	netdev = adapter->netdev;
 
@@ -6640,6 +6684,8 @@ static int rnpgbe_rm_adpater(struct rnpgbe_adapter *adapter)
 
 	remove_mbx_irq(adapter);
 	rnpgbe_clear_interrupt_scheme(adapter);
+
+	rnpgbe_uart_exit(adapter->pdev, hw);
 
 	if (adapter->io_addr)
 		iounmap(adapter->io_addr);
@@ -6755,8 +6801,7 @@ static int rnpgbe_init_firmware(struct rnpgbe_hw *hw, const u8 *data,
 			iowrite32(old_data, (hw->hw_addr + fw_off));
 		}
 
-		if (pos == old_pos)
-			pos += get_len;
+		pos += get_len;
 	}
 	/* write first 4k header */
 	{
@@ -6809,8 +6854,7 @@ static int rnpgbe_init_firmware(struct rnpgbe_hw *hw, const u8 *data,
 			}
 		}
 
-		if (pos == old_pos)
-			pos += get_len;
+		pos += get_len;
 	}
 
 	kfree(buf);
@@ -6846,8 +6890,8 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 	void __iomem *hw_addr = NULL;
 	struct net_device *netdev;
 	struct rnpgbe_hw *hw;
-	u32 dma_version = 0;
 	static int bd_number;
+	u32 dma_version = 0;
 	int i, err = 0;
 	//netdev_features_t hw_enc_features = 0;
 
@@ -6891,7 +6935,6 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 				RNP_NIC_BAR_N500);
 			return -EIO;
 		}
-
 		/* get dma version */
 		dma_version = rnpgbe_rd_reg(hw_addr);
 
@@ -6967,7 +7010,6 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 				RNP_NIC_BAR_N210);
 			return -EIO;
 		}
-
 		/* get dma version */
 		dma_version = rnpgbe_rd_reg(hw_addr);
 
@@ -6980,10 +7022,9 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 				  RNP_FLAG_LEGACY_CAPABLE;
 		break;
 	default:
-		hw_addr_bar0 = ioremap(pci_resource_start(pdev, 0),
-				       pci_resource_len(pdev, 0));
-		hw_addr = ioremap(pci_resource_start(pdev, 0),
-				  pci_resource_len(pdev, 0));
+		dev_err(&pdev->dev, "Unsupported hardware type: %d\n",
+			hw->hw_type);
+		err = -ENODEV;
 		goto err_free_net;
 	}
 
@@ -6991,6 +7032,7 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 	adapter->io_addr = hw_addr;
 	adapter->io_addr_bar0 = hw_addr_bar0;
 
+	hw->driver_version = driver_version;
 	hw->dma_version = dma_version;
 	adapter->msg_enable = netif_msg_init(debug, NETIF_MSG_DRV);
 
@@ -7017,9 +7059,10 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 			}
 
 			/* get lldp status if version large than 0.1.1.40 */
-			if (hw->fw_version >= 0x00010128 &&
-			    ((hw->fw_version & 0xff000000) == 0))
+			if (((hw->fw_version & 0x7fffffff) >= 0x00010128)) {
+				//printk("get lldp\n");
 				rnpgbe_mbx_lldp_get(hw);
+			}
 
 			if (hw->lldp_status.enable)
 				adapter->priv_flags |= RNP_PRIV_FLAG_LLDP;
@@ -7048,7 +7091,8 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 
 	if (hw->force_en)
 		adapter->priv_flags |= RNP_PRIV_FLAG_LINK_DOWN_ON_CLOSE;
-	hw->driver_version = driver_version;
+	if (hw->jitter_en)
+		adapter->priv_flags |= RNP_PRIV_FLAG_LINK_JITTER_PROTECT;
 	hw->default_rx_queue = 0;
 
 	/* Setup hw api */
@@ -7065,7 +7109,7 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 	err = hw->ops.reset_hw(hw);
 	hw->phy.reset_if_overtemp = false;
 	if (err) {
-		e_dev_err("HW Init failed: %d\n", err);
+		dev_err(&pdev->dev, "HW Init failed: %d\n", err);
 		goto err_sw_init;
 	}
 	hw->ops.setup_link(hw, DEFAULT_ADV, 1, 0, 0);
@@ -7164,12 +7208,12 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 	if (adapter->flags2 & RNP_FLAG2_RSC_ENABLED)
 		netdev->features |= NETIF_F_LRO;
 
-	ether_addr_copy(netdev->dev_addr, hw->mac.perm_addr);
+	eth_hw_addr_set(netdev, hw->mac.perm_addr);
 	memcpy(netdev->perm_addr, hw->mac.perm_addr, netdev->addr_len);
 	//pr_info("dev mac:%pM\n", netdev->dev_addr);
 
 	if (!is_valid_ether_addr(netdev->dev_addr)) {
-		e_dev_err("invalid MAC address\n");
+		dev_err(&pdev->dev, "invalid MAC address\n");
 		err = -EIO;
 		goto err_sw_init;
 	}
@@ -7238,7 +7282,7 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 		strscpy(netdev->name, "eth%d", sizeof(netdev->name));
 	err = register_netdev(netdev);
 	if (err) {
-		e_dev_err("register_netdev failed!\n");
+		dev_err(&pdev->dev, "register_netdev failed!\n");
 		goto err_register;
 	}
 
@@ -7246,14 +7290,19 @@ static int rnpgbe_add_adapter(struct pci_dev *pdev, struct rnpgbe_info *ii,
 	netif_carrier_off(netdev);
 
 	if (adapter->flags & RNP_FLAG_SRIOV_ENABLED) {
-		DPRINTK(PROBE, INFO, "IOV is enabled with %d VFs\n",
-			adapter->num_vfs);
+		netdev_dbg(netdev, "IOV is enabled with %d VFs\n",
+			   adapter->num_vfs);
 		for (i = 0; i < adapter->num_vfs; i++)
 			rnpgbe_vf_configuration(pdev, (i | 0x10000000));
 	}
 
 	if (rnpgbe_sysfs_init(adapter))
-		e_err(probe, "failed to allocate sysfs resources\n");
+		netdev_err(netdev, "failed to allocate sysfs resources\n");
+
+	err = rnpgbe_uart_init(pdev, adapter->io_addr, hw);
+	if (err)
+		dev_warn(&pdev->dev, "Failed to initialize virtual UART (%d)\n",
+			 err);
 
 	rnpgbe_dbg_adapter_init(adapter);
 
@@ -7262,6 +7311,7 @@ err_register:
 	remove_mbx_irq(adapter);
 	rnpgbe_clear_interrupt_scheme(adapter);
 err_sw_init:
+	rnpgbe_uart_exit(adapter->pdev, hw);
 	rnpgbe_disable_sriov(adapter);
 err_free_net:
 	free_netdev(netdev);
@@ -7420,9 +7470,10 @@ static pci_ers_result_t rnpgbe_io_error_detected(struct pci_dev *pdev,
 		unsigned int device_id;
 
 		vf = (req_id & 0x7F) >> 1;
-		e_dev_err("VF %d has caused a PCIe error\n", vf);
-		e_dev_err("TLP: dw0: %8.8x\tdw1: %8.8x\tdw2: %8.8x\tdw3: %8.8x\n",
-			  dw0, dw1, dw2, dw3);
+		dev_err(&pdev->dev, "VF %d has caused a PCIe error\n", vf);
+		dev_err(&pdev->dev,
+			"TLP: dw0: %8.8x\tdw1: %8.8x\tdw2: %8.8x\tdw3: %8.8x\n",
+			dw0, dw1, dw2, dw3);
 
 		device_id = PCI_DEVICE_ID_N500_VF;
 
@@ -7440,7 +7491,7 @@ static pci_ers_result_t rnpgbe_io_error_detected(struct pci_dev *pdev,
 		 * VFLR.  Just clean up the AER in that case.
 		 */
 		if (vfdev) {
-			e_dev_err("Issuing VFLR to VF %d\n", vf);
+			dev_err(&pdev->dev, "Issuing VFLR to VF %d\n", vf);
 			pci_write_config_dword(vfdev, 0xA8, 0x00008000);
 			/* Free device reference count */
 			pci_dev_put(vfdev);
@@ -7486,7 +7537,7 @@ static pci_ers_result_t rnpgbe_io_slot_reset(struct pci_dev *pdev)
 	struct rnpgbe_adapter *adapter = pci_get_drvdata(pdev);
 
 	if (pci_enable_device_mem(pdev)) {
-		e_err(probe, "Cannot re-enable PCI device after reset.\n");
+		dev_err(&pdev->dev, "Cannot re-enable PCI device after reset.\n");
 		result = PCI_ERS_RESULT_DISCONNECT;
 	} else {
 		/* force other cpu write back */
@@ -7517,7 +7568,7 @@ static void rnpgbe_io_resume(struct pci_dev *pdev)
 
 #ifdef CONFIG_PCI_IOV
 	if (adapter->vferr_refcount) {
-		e_info(drv, "Resuming after VF err\n");
+		netdev_info(netdev, "Resuming after VF err\n");
 		adapter->vferr_refcount--;
 		return;
 	}
@@ -7597,9 +7648,14 @@ static int __init rnpgbe_init_module(void)
 	}
 
 	rnpgbe_dbg_init();
+	ret = rnpgbe_uart_global_init();
+	if (ret)
+		pr_warn("%s: Virtual UART disabled, initialization failed (%d)\n",
+			rnpgbe_driver_name, ret);
 
 	ret = pci_register_driver(&rnpgbe_driver);
 	if (ret) {
+		rnpgbe_uart_global_exit();
 		destroy_workqueue(rnpgbe_wq);
 		rnpgbe_dbg_exit();
 		return ret;
@@ -7613,9 +7669,10 @@ module_init(rnpgbe_init_module);
 static void __exit rnpgbe_exit_module(void)
 {
 	pci_unregister_driver(&rnpgbe_driver);
+	rnpgbe_uart_global_exit();
 	destroy_workqueue(rnpgbe_wq);
 	rnpgbe_dbg_exit();
-	rcu_barrier(); /* Wait for completion of call_rcu()'s */
+	rcu_barrier();
 }
 
 module_exit(rnpgbe_exit_module);

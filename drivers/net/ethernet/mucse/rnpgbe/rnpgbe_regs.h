@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2022 - 2026 Mucse Corporation. */
+/* Copyright(c) 2022 - 2024 Mucse Corporation. */
 
 #ifndef RNPGBE_REGS_H
 #define RNPGBE_REGS_H
@@ -13,6 +13,9 @@
 /*	GMAC	| 32KB	| 2_0000H  | 2_7FFFH */
 /*	MSIX    | 32KB  | 2_8000H  | 2_FFFFH */
 /* ------------------------------------------*/
+
+/* all supported hw types (N500/N210/N210L) map the NIC regs at BAR2 */
+#define RNP_NIC_BAR 2
 
 /* ==================== DMA Global Registers ==================== */
 #define RNPGBE_RING_BASE (0x1000)

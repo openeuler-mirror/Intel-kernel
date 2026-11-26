@@ -12,7 +12,7 @@
 
 #define RNP_MAX_NIC 32
 
-#define OPTION_UNSET -1
+#define OPTION_UNSET (-1)
 #define OPTION_DISABLED 0
 #define OPTION_ENABLED 1
 
@@ -47,7 +47,7 @@ RNP_PARAM(IntMode, "Change Interrupt Mode (0=Legacy, 1=MSI, 2=MSI-X), default 2"
 #define RNP_INT_MSI 1
 #define RNP_INT_MSIX 2
 
-#if IS_ENABLED(CONFIG_PCI_IOV)
+#ifdef CONFIG_PCI_IOV
 /* max_vfs - SR I/O Virtualization
  *
  * Valid Range: 0-7 for n500/n210
@@ -57,8 +57,7 @@ RNP_PARAM(IntMode, "Change Interrupt Mode (0=Legacy, 1=MSI, 2=MSI-X), default 2"
  * Default Value: 0
  */
 
-RNP_PARAM(max_vfs, "Number of Virtual Functions: 0 = disable (default), "
-		"1-" XSTRINGIFY(MAX_SRIOV_VFS) " = enable this many VFs");
+RNP_PARAM(max_vfs, "Number of Virtual Functions: 0 = disable (default)");
 
 /* SRIOV_Mode (SRIOV Mode)
  *
@@ -195,8 +194,8 @@ static int rnpgbe_validate_option(struct net_device *netdev,
  **/
 void rnpgbe_check_options(struct rnpgbe_adapter *adapter)
 {
-	int bd = adapter->bd_number;
 	u32 *aflags = &adapter->flags;
+	int bd = adapter->bd_number;
 
 	if (bd >= RNP_MAX_NIC) {
 		netdev_notice(adapter->netdev,
@@ -281,8 +280,8 @@ void rnpgbe_check_options(struct rnpgbe_adapter *adapter)
 			if (rnpgbe_validate_option(adapter->netdev, &vfs,
 						   &opt)) {
 				vfs = 0;
-				DPRINTK(PROBE, INFO,
-					"max_vfs out of range Disabling SR-IOV.\n");
+				netdev_dbg(adapter->netdev,
+					   "max_vfs out of range, Disabling SR-IOV.\n");
 			}
 
 			adapter->num_vfs = vfs;

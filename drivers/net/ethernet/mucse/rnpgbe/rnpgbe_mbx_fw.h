@@ -13,9 +13,8 @@
 
 /* == PF <--> VF mailbox ==== */
 #define SHARE_MEM_BYTES 64
-#define PF_VF_SHM(mbx, vf)                                                     \
-	((mbx)->pf_vf_shm_base +                                                 \
-	(mbx)->mbx_mem_size * (vf))
+#define PF_VF_SHM(mbx, vf) \
+	((mbx)->pf_vf_shm_base + (mbx)->mbx_mem_size * (vf))
 #define PF2VF_COUNTER(mbx, vf) (PF_VF_SHM(mbx, vf) + 0)
 #define VF2PF_COUNTER(mbx, vf) (PF_VF_SHM(mbx, vf) + 4)
 #define PF_VF_SHM_DATA(mbx, vf) (PF_VF_SHM(mbx, vf) + 8)
@@ -42,13 +41,13 @@ struct mbx_fw_cmd_reply;
 typedef void (*cookie_cb)(struct mbx_fw_cmd_reply *reply, void *priv);
 
 struct mbx_req_cookie {
-	int magic;
-#define COOKIE_MAGIC 0xCE
-	cookie_cb cb;
-	int timeout_jiffes;
+	//int magic;
+	//#define COOKIE_MAGIC 0xCE
+	//	cookie_cb cb;
 	int errcode;
-	wait_queue_head_t wait;
-	int done;
+	//wait_queue_head_t wait;
+	struct completion comp;
+	//int done;
 	int priv_len;
 	char priv[64];
 };
@@ -87,6 +86,8 @@ enum GENERIC_CMD {
 	DRIVER_INSMOD = 0x0803,
 	SYSTEM_SUSPUSE = 0x0804,
 	SYSTEM_FORCE = 0x0805,
+	UART_STATE = 0x0806,
+	SYSTEM_JITTER = 0x0807,
 	/*sfp-module*/
 	SFP_MODULE_READ = 0x0900,
 	SFP_MODULE_WRITE = 0x0901,
@@ -156,6 +157,8 @@ struct phy_abilities {
 			u32 lldp_enabled : 1;
 			u32 only_1g : 1;
 			u32 force_down_en: 1;
+			u32 virt_uart_en: 1;
+			u32 link_jitter_protect: 1;
 		} e;
 	};
 } __packed;
@@ -317,7 +320,15 @@ struct mbx_fw_cmd_req {
 		struct {
 			__le32 lane;
 			__le32 status;
+		} ifuart;
+		struct {
+			__le32 lane;
+			__le32 status;
 		} ifforce;
+		struct {
+			__le32 lane;
+			__le32 status;
+		} ifjitter;
 		struct {
 			__le32 lane;
 			__le32 status;
@@ -804,6 +815,19 @@ static inline void build_ifinsmod(struct mbx_fw_cmd_req *req,
 	req->ifinsmod.status = cpu_to_le32(status);
 }
 
+static inline void build_ifuart(struct mbx_fw_cmd_req *req,
+				unsigned int nr_lane, int status)
+{
+	req->flags = 0;
+	req->opcode = cpu_to_le16(UART_STATE);
+	req->datalen = cpu_to_le16(sizeof(req->ifuart));
+	req->cookie = NULL;
+	req->reply_lo = 0;
+	req->reply_hi = 0;
+	req->ifuart.lane = cpu_to_le32(nr_lane);
+	req->ifuart.status = cpu_to_le32(status);
+}
+
 static inline void build_ifsuspuse(struct mbx_fw_cmd_req *req,
 				   unsigned int nr_lane, int status)
 {
@@ -828,6 +852,19 @@ static inline void build_ifforce(struct mbx_fw_cmd_req *req,
 	req->reply_hi = 0;
 	req->ifforce.lane = cpu_to_le32(nr_lane);
 	req->ifforce.status = cpu_to_le32(status);
+}
+
+static inline void build_ifjitter(struct mbx_fw_cmd_req *req,
+				  unsigned int nr_lane, int status)
+{
+	req->flags = 0;
+	req->opcode = cpu_to_le16(SYSTEM_JITTER);
+	req->datalen = cpu_to_le16(sizeof(req->ifjitter));
+	req->cookie = NULL;
+	req->reply_lo = 0;
+	req->reply_hi = 0;
+	req->ifjitter.lane = cpu_to_le32(nr_lane);
+	req->ifjitter.status = cpu_to_le32(status);
 }
 
 static inline void build_mbx_sfp_read(struct mbx_fw_cmd_req *req,

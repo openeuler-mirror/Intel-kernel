@@ -139,7 +139,7 @@ static int adjust_systime(void __iomem *ioaddr, u32 sec, u32 nsec, int add_sub,
 	}
 
 	writel(sec, ioaddr + PTP_STSUR);
-	value = (add_sub << RNP_PTP_STNSUR_ADDSUB_SHIFT) | nsec;
+	value = ((u32)!!add_sub << RNP_PTP_STNSUR_ADDSUB_SHIFT) | nsec;
 	writel(value, ioaddr + PTP_STNSUR);
 
 	/* issue command to initialize the system time value */
@@ -169,6 +169,46 @@ static const struct rnpgbe_hwtimestamp mac_ptp = {
 	.get_systime = get_systime,
 };
 
+/* Some kernels declare mul_u64_u64_div_u64() without exporting it. */
+static u64 rnpgbe_mul_u64_u64_div_u64(u64 a, u64 b, u64 c)
+{
+	u64 res = 0, div, rem;
+	int shift;
+
+	/* can a * b overflow ? */
+	if (ilog2(a) + ilog2(b) > 62) {
+		/*
+		 * (b * a) / c is equal to
+		 *
+		 *      (b / c) * a +
+		 *      (b % c) * a / c
+		 *
+		 * if nothing overflows. Can the 1st multiplication
+		 * overflow? Yes, but we do not care: this can only
+		 * happen if the end result can't fit in u64 anyway.
+		 *
+		 * So the code below does
+		 *
+		 *      res = (b / c) * a;
+		 *      b = b % c;
+		 */
+		div = div64_u64_rem(b, c, &rem);
+		res = div * a;
+		b = rem;
+
+		shift = ilog2(a) + ilog2(b) - 62;
+		if (shift > 0) {
+			/* drop precision */
+			b >>= shift;
+			c >>= shift;
+			if (!c)
+				return res;
+		}
+	}
+
+	return res + div64_u64(a * b, c);
+}
+
 static inline u64 adjust_by_scaled_ppm(u64 base, long scaled_ppm)
 {
 	bool negative = false;
@@ -179,7 +219,7 @@ static inline u64 adjust_by_scaled_ppm(u64 base, long scaled_ppm)
 		scaled_ppm = -scaled_ppm;
 	}
 
-	diff = mul_u64_u64_div_u64(base, (u64)scaled_ppm, 1000000ULL << 16);
+	diff = rnpgbe_mul_u64_u64_div_u64(base, (u64)scaled_ppm, 1000000ULL << 16);
 
 	return negative ? base - diff : base + diff;
 }
