@@ -60,7 +60,7 @@ extern struct rnpgbe_info rnpgbe_n210L_info;
 #define ACTION_TO_MPE (130)
 #define MPE_PORT (10)
 #define AUTO_ALL_MODES 0
-#define CHECK_DATA (0xaabc)
+#define MAGIC_NUM (0xaabc)
 /* TX/RX descriptor defines */
 #define RNP_DEFAULT_TXD 512
 #define RNP_REQ_TX_DESCRIPTOR_MULTIPLE 8
@@ -282,7 +282,6 @@ struct rnpgbe_rx_queue_stats {
 	u64 rx_equal_count;
 	u64 rx_clean_times;
 	u64 rx_clean_count;
-	u64 rx_resync;
 };
 
 enum rnpgbe_ring_state_t {
@@ -761,6 +760,8 @@ struct rnpgbe_adapter {
 #define RNP_PRIV_FLAG_RX_COALESCE BIT(26)
 #define RNP_PRIV_FLAG_LLDP BIT(27)
 #define RNP_PRIV_FLAG_LINK_DOWN_ON_CLOSE BIT(28)
+#define RNP_PRIV_FLAG_LINK_JITTER_PROTECT BIT(29)
+#define RNP_PRIV_FLAG_VERBOSE_STATISTICS BIT(30)
 #define PRIV_DATA_EN BIT(7)
 	int rss_func_mode;
 	int outer_vlan_type;
@@ -1112,4 +1113,7 @@ int rnpgbe_fw_update(struct rnpgbe_hw *hw, int partition, const u8 *fw_bin,
 void rnpgbe_service_event_schedule(struct rnpgbe_adapter *adapter);
 int rsp_hal_sfc_flash_erase(struct rnpgbe_hw *hw, u32 size);
 int rsp_hal_sfc_write_protect(struct rnpgbe_hw *hw, u32 value);
+
+#include "rnpgbe_wrap.h"
+
 #endif /* _RNPGBE_H_ */

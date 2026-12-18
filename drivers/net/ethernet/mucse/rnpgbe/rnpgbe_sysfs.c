@@ -17,6 +17,7 @@
 #include "version.h"
 #include "rnpgbe_mbx.h"
 #include "rnpgbe_mbx_fw.h"
+#include "rnpgbe_uart.h"
 
 struct maintain_req {
 	int magic;
@@ -184,26 +185,34 @@ static ssize_t maintain_read(struct file *file, struct kobject *kobj,
 			     struct bin_attribute *attr, char *buf, loff_t off,
 			     size_t count)
 {
-	struct device *dev = kobj_to_dev(kobj);
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	int rbytes = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct device *dev;
+	size_t remaining;
+	size_t rbytes;
 
-	if (!adapter->maintain_buf)
+	dev = kobj_to_dev(kobj);
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+
+	if (off < 0)
+		return -EINVAL;
+
+	if (!adapter->maintain_buf || off >= adapter->maintain_buf_len)
 		return 0;
 
-	if (off + count > adapter->maintain_buf_len)
-		rbytes = adapter->maintain_buf_len - off;
+	remaining = adapter->maintain_buf_len - (size_t)off;
+	rbytes = min(count, remaining);
 
 	memcpy(buf, adapter->maintain_buf + off, rbytes);
 
-	if ((off + rbytes) >= adapter->maintain_buf_len) {
+	if (rbytes == remaining) {
 		kfree(adapter->maintain_buf);
 		adapter->maintain_buf = NULL;
 		adapter->maintain_buf_len = 0;
 	}
 
-	return rbytes;
+	return (ssize_t)rbytes;
 }
 
 static void n500_exchange_share_ram(struct rnpgbe_hw *hw,
@@ -295,15 +304,25 @@ static ssize_t maintain_write(struct file *file, struct kobject *kobj,
 			      loff_t off,
 			      size_t count)
 {
-	struct device *dev = kobj_to_dev(kobj);
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	struct maintain_req *req;
+	struct rnpgbe_hw *hw;
 	void *dma_buf = NULL;
+	struct device *dev;
 	dma_addr_t dma_phy;
 	int err = -EINVAL;
 	int bytes;
+
+	dev = kobj_to_dev(kobj);
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+
+	if (rnpgbe_uart_is_open(hw->pdev)) {
+		netdev_err(netdev, "Virtual UART is open, cannot maintain");
+		return -EBUSY;
+	}
 
 	if (off == 0) {
 		if (count < sizeof(*req))
@@ -417,6 +436,8 @@ static ssize_t maintain_write(struct file *file, struct kobject *kobj,
 			adapter->maintain_buf_len = (reply_bytes + 3) & (~3);
 			adapter->maintain_buf = kmalloc(adapter->maintain_buf_len, GFP_KERNEL);
 			if (!adapter->maintain_buf) {
+				netdev_err(netdev, "alloc failed for maintain buf:%d\n",
+					   adapter->maintain_buf_len);
 				err = -ENOMEM;
 
 				goto err_quit;
@@ -472,12 +493,17 @@ static BIN_ATTR_RW(maintain, 1 * 1024 * 1024);
 static ssize_t version_info_show(struct device *dev, struct device_attribute *attr,
 				 char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	int ret = 0;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
+	int ret;
 
-	ret += sprintf(buf + ret, "drver: %s %s\n",
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+	ret = 0;
+
+	ret += sprintf(buf + ret, "driver: %s %s\n",
 			rnpgbe_driver_version, GIT_COMMIT);
 
 	ret += sprintf(buf + ret, "fw   : %d.%d.%d.%d 0x%08x\n",
@@ -496,13 +522,19 @@ static ssize_t version_info_show(struct device *dev, struct device_attribute *at
 static ssize_t rx_desc_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	u32 rx_ring_num = adapter->sysfs_rx_ring_num;
-	u32 rx_desc_num = adapter->sysfs_rx_desc_num;
-	struct rnpgbe_ring *ring = adapter->rx_ring[rx_ring_num];
+	struct rnpgbe_adapter *adapter;
 	union rnpgbe_rx_desc *desc;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	u32 rx_ring_num;
+	u32 rx_desc_num;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	rx_ring_num = adapter->sysfs_rx_ring_num;
+	rx_desc_num = adapter->sysfs_rx_desc_num;
+	ring = adapter->rx_ring[rx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state)) {
 		ret += sprintf(buf + ret, "port not up\n");
@@ -522,14 +554,18 @@ static ssize_t rx_desc_info_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	ssize_t ret = count;
+	u32 rx_desc_num;
+	u32 rx_ring_num;
 
-	u32 rx_desc_num = adapter->sysfs_rx_desc_num;
-	u32 rx_ring_num = adapter->sysfs_rx_ring_num;
-
-	struct rnpgbe_ring *ring = adapter->rx_ring[rx_ring_num];
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	rx_desc_num = adapter->sysfs_rx_desc_num;
+	rx_ring_num = adapter->sysfs_rx_ring_num;
+	ring = adapter->rx_ring[rx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state))
 		return ret;
@@ -547,9 +583,12 @@ static ssize_t rx_desc_info_store(struct device *dev,
 static ssize_t tcp_sync_info_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	if (adapter->priv_flags & RNP_PRIV_FLAG_TCP_SYNC)
 		ret += sprintf(buf + ret, "tcp syn to queue %d prio %s\n",
@@ -567,11 +606,15 @@ static ssize_t tcp_sync_info_store(struct device *dev,
 				   struct device_attribute *attr,
 				   const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	u32 tcp_sync_queue;
-	int ret = count;
+	ssize_t ret = count;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 
 	if (kstrtou32(buf, 0, &tcp_sync_queue) != 0)
 		return -EINVAL;
@@ -602,9 +645,12 @@ static ssize_t tcp_sync_info_store(struct device *dev,
 static ssize_t rx_skip_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	if (adapter->priv_flags & RNP_PRIV_FLAG_RX_SKIP_EN)
 		ret += sprintf(buf + ret, "rx skip bytes: %d\n",
@@ -618,9 +664,12 @@ static ssize_t rx_skip_info_show(struct device *dev,
 static ssize_t rx_drop_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	ret += sprintf(buf + ret, "rx_drop_status %llx\n",
 		       adapter->rx_drop_status);
@@ -632,11 +681,15 @@ static ssize_t rx_drop_info_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	u64 rx_drop_status;
-	int ret = count;
+	ssize_t ret = count;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 
 	if (kstrtou64(buf, 0, &rx_drop_status) != 0)
 		return -EINVAL;
@@ -650,9 +703,12 @@ static ssize_t rx_drop_info_store(struct device *dev,
 static ssize_t outer_vlan_info_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	if (adapter->priv_flags & RNP_PRIV_FLAG_DOUBLE_VLAN)
 		ret += sprintf(buf + ret, "double vlan on\n");
@@ -683,18 +739,22 @@ static ssize_t outer_vlan_info_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	u32 outer_vlan_type;
+	ssize_t ret = count;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 
 	if (kstrtou32(buf, 0, &outer_vlan_type) != 0)
 		return -EINVAL;
 	if (outer_vlan_type < outer_vlan_type_max)
 		adapter->outer_vlan_type = outer_vlan_type;
 	else
-		ret = -EINVAL;
+		return -EINVAL;
 	if (hw->ops.set_outer_vlan_type)
 		hw->ops.set_outer_vlan_type(hw, outer_vlan_type);
 
@@ -704,9 +764,12 @@ static ssize_t outer_vlan_info_store(struct device *dev,
 static ssize_t tx_stags_info_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	if (adapter->flags2 & RNP_FLAG2_VLAN_STAGS_ENABLED)
 		ret += sprintf(buf + ret, "tx stags on\n");
@@ -722,12 +785,17 @@ static ssize_t tx_stags_info_store(struct device *dev,
 				   struct device_attribute *attr,
 				   const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_eth_info *eth = &hw->eth;
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct rnpgbe_eth_info *eth;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
+	ssize_t ret = count;
 	u16 tx_stags;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+	eth = &hw->eth;
 
 	if (kstrtou16(buf, 0, &tx_stags) != 0)
 		return -EINVAL;
@@ -744,9 +812,12 @@ static ssize_t tx_stags_info_store(struct device *dev,
 static ssize_t gephy_test_info_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	if (adapter->gephy_test_mode)
 		ret += sprintf(buf + ret, "gephy_test on: %d\n",
@@ -761,11 +832,15 @@ static ssize_t gephy_test_info_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
+	ssize_t ret = count;
 	u32 test_mode;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 
 #define MAX_MODE (5)
 	if (kstrtou32(buf, 0, &test_mode) != 0)
@@ -783,13 +858,19 @@ static ssize_t gephy_test_info_store(struct device *dev,
 static ssize_t tx_desc_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	u32 tx_ring_num = adapter->sysfs_tx_ring_num;
-	u32 tx_desc_num = adapter->sysfs_tx_desc_num;
-	struct rnpgbe_ring *ring = adapter->tx_ring[tx_ring_num];
+	struct rnpgbe_adapter *adapter;
 	struct rnpgbe_tx_desc *desc;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	u32 tx_ring_num;
+	u32 tx_desc_num;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	tx_ring_num = adapter->sysfs_tx_ring_num;
+	tx_desc_num = adapter->sysfs_tx_desc_num;
+	ring = adapter->tx_ring[tx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state)) {
 		ret += sprintf(buf + ret, "port not up\n");
@@ -809,12 +890,18 @@ static ssize_t tx_desc_info_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	u32 tx_desc_num = adapter->sysfs_tx_desc_num;
-	u32 tx_ring_num = adapter->sysfs_tx_ring_num;
-	struct rnpgbe_ring *ring = adapter->tx_ring[tx_ring_num];
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	u32 tx_desc_num;
+	u32 tx_ring_num;
+	ssize_t ret = count;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	tx_desc_num = adapter->sysfs_tx_desc_num;
+	tx_ring_num = adapter->sysfs_tx_ring_num;
+	ring = adapter->tx_ring[tx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state))
 		return ret;
@@ -832,12 +919,17 @@ static ssize_t tx_desc_info_store(struct device *dev,
 static ssize_t rx_ring_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	u32 rx_ring_num = adapter->sysfs_rx_ring_num;
-	struct rnpgbe_ring *ring = adapter->rx_ring[rx_ring_num];
+	struct rnpgbe_adapter *adapter;
 	union rnpgbe_rx_desc *rx_desc;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	u32 rx_ring_num;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	rx_ring_num = adapter->sysfs_rx_ring_num;
+	ring = adapter->rx_ring[rx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state)) {
 		ret += sprintf(buf + ret, "port not up\n");
@@ -859,14 +951,17 @@ static ssize_t rx_ring_info_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	ssize_t ret = count;
+	u32 rx_ring_num;
 
-	u32 rx_ring_num = adapter->sysfs_rx_ring_num;
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	rx_ring_num = adapter->sysfs_rx_ring_num;
 
 	if (test_bit(__RNP_DOWN, &adapter->state))
-		return ret;
+		return -EBUSY;
 
 	if (kstrtou32(buf, 0, &rx_ring_num) != 0)
 		return -EINVAL;
@@ -881,13 +976,18 @@ static ssize_t rx_ring_info_store(struct device *dev,
 static ssize_t tx_ring_info_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	u32 tx_ring_num = adapter->sysfs_tx_ring_num;
-	struct rnpgbe_ring *ring = adapter->tx_ring[tx_ring_num];
 	struct rnpgbe_tx_buffer *tx_buffer;
 	struct rnpgbe_tx_desc *eop_desc;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_ring *ring;
+	u32 tx_ring_num;
 	int ret = 0;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	tx_ring_num = adapter->sysfs_tx_ring_num;
+	ring = adapter->tx_ring[tx_ring_num];
 
 	if (test_bit(__RNP_DOWN, &adapter->state)) {
 		ret += sprintf(buf + ret, "port not up\n");
@@ -916,14 +1016,17 @@ static ssize_t tx_ring_info_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	int ret = count;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	ssize_t ret = count;
+	u32 tx_ring_num;
 
-	u32 tx_ring_num = adapter->sysfs_tx_ring_num;
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	tx_ring_num = adapter->sysfs_tx_ring_num;
 
 	if (test_bit(__RNP_DOWN, &adapter->state))
-		return ret;
+		return -EBUSY;
 
 	if (kstrtou32(buf, 0, &tx_ring_num) != 0)
 		return -EINVAL;
@@ -939,13 +1042,18 @@ static ssize_t tx_ring_info_store(struct device *dev,
 static ssize_t active_vid_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	u8 vfnum = hw->max_vfs - 1;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	u16 current_vid = 0;
 	int ret = 0;
+	u8 vfnum;
 	u16 vid;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+	vfnum = hw->max_vfs - 1;
 	/* use last-vf's table entry. the last */
 
 	if ((adapter->flags & RNP_FLAG_SRIOV_ENABLED)) {
@@ -965,14 +1073,19 @@ static ssize_t active_vid_store(struct device *dev,
 				struct device_attribute *attr, const char *buf,
 				size_t count)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	int err = -EINVAL;
-	struct rnpgbe_hw *hw = &adapter->hw;
-	u8 vfnum = hw->max_vfs - 1;
 	/* use last-vf's table entry. the last */
 	int port = 0;
+	u8 vfnum;
 	u16 vid;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+	vfnum = hw->max_vfs - 1;
 
 	if (!(adapter->flags & RNP_FLAG_SRIOV_ENABLED))
 		return -EIO;
@@ -992,15 +1105,21 @@ static ssize_t active_vid_store(struct device *dev,
 		err = 0;
 	}
 
-	return err ? err : count;
+	if (err)
+		return err;
+
+	return (ssize_t)count;
 }
 
 static ssize_t port_idx_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
 	int ret = 0;
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
 
 	ret += sprintf(buf, "%d\n", adapter->portid_of_card);
 	return ret;
@@ -1011,12 +1130,16 @@ static DEVICE_ATTR_RO(port_idx);
 static ssize_t debug_link_stat_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	int ret = 0;
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
 
-	ret += sprintf(buf, "%d %d dumy:0x%x up-flag:%lx carry:%d\n",
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
+
+	ret += sprintf(buf, "%d %d dummy:0x%x up-flag:%lx carry:%d\n",
 		       adapter->link_up, adapter->hw.link, hw_rd32(hw, 0xc),
 		       adapter->flags & RNP_FLAG_NEED_LINK_UPDATE,
 		       netif_carrier_ok(netdev));
@@ -1028,10 +1151,14 @@ static DEVICE_ATTR_RO(debug_link_stat);
 static ssize_t pci_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
 	int ret = 0;
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 
 	if (rnpgbe_mbx_get_lane_stat(hw) != 0)
 		ret += sprintf(buf, " IO Error\n");
@@ -1046,10 +1173,14 @@ static DEVICE_ATTR_RO(pci);
 static ssize_t temperature_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
 	int ret = 0, temp = 0, voltage = 0;
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct rnpgbe_hw *hw;
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	hw = &adapter->hw;
 	/* n210 not support temp */
 	if (hw->hw_type != rnpgbe_hw_n500) {
 		ret += sprintf(buf, "chip not support this\n");
@@ -1078,10 +1209,14 @@ static struct pci_dev *pcie_find_root_port_old(struct pci_dev *dev)
 static ssize_t root_slot_info_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
-	struct net_device *netdev = to_net_device(dev);
-	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	struct rnpgbe_adapter *adapter;
+	struct net_device *netdev;
+	struct pci_dev *root_pdev;
 	int ret = 0;
-	struct pci_dev *root_pdev = pcie_find_root_port_old(adapter->pdev);
+
+	netdev = to_net_device(dev);
+	adapter = netdev_priv(netdev);
+	root_pdev = pcie_find_root_port_old(adapter->pdev);
 
 	if (root_pdev) {
 		ret += sprintf(buf + ret, "%02x:%02x.%x\n",
@@ -1195,6 +1330,9 @@ int rnpgbe_sysfs_init(struct rnpgbe_adapter *adapter)
 		return flag;
 	}
 #if IS_ENABLED(CONFIG_HWMON)
+	if (adapter->hw.hw_type != rnpgbe_hw_n500 || adapter->hw.pfvfnum)
+		goto no_thermal;
+
 	/* If this method isn't defined we don't support thermals */
 	if (!adapter->hw.ops.init_thermal_sensor_thresh)
 		goto no_thermal;
@@ -1253,8 +1391,10 @@ no_thermal:
 #endif /* CONFIG_HWMON */
 	goto exit;
 
+#if IS_ENABLED(CONFIG_HWMON)
 err:
 	rnpgbe_sysfs_exit(adapter);
+#endif
 exit:
 	return rc;
 }

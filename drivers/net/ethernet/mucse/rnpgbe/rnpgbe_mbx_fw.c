@@ -9,23 +9,24 @@
 #include "rnpgbe.h"
 #include "rnpgbe_mbx.h"
 #include "rnpgbe_mbx_fw.h"
+#include "rnpgbe_uart.h"
 
 #define RNP_FW_MAILBOX_SIZE RNP_VFMAILBOX_SIZE
 
-static struct mbx_req_cookie *mbx_cookie_zalloc(int priv_len)
-{
-	struct mbx_req_cookie *cookie =
-		kzalloc(sizeof(*cookie) + priv_len, GFP_KERNEL);
-
-	if (cookie) {
-		cookie->timeout_jiffes = 30 * HZ;
-		cookie->magic = COOKIE_MAGIC;
-		cookie->priv_len = priv_len;
-		init_waitqueue_head(&cookie->wait);
-	}
-
-	return cookie;
-}
+//static struct mbx_req_cookie *mbx_cookie_zalloc(int priv_len)
+//{
+//	struct mbx_req_cookie *cookie =
+//		kzalloc(sizeof(*cookie) + priv_len, GFP_KERNEL);
+//
+//	if (cookie) {
+//		cookie->timeout_jiffes = 30 * HZ;
+//		cookie->magic = COOKIE_MAGIC;
+//		cookie->priv_len = priv_len;
+//		//init_waitqueue_head(&cookie->wait);
+//	}
+//
+//	return cookie;
+//}
 
 static int rnpgbe_mbx_write_posted_locked(struct rnpgbe_hw *hw,
 					  struct mbx_fw_cmd_req *req)
@@ -39,20 +40,22 @@ static int rnpgbe_mbx_write_posted_locked(struct rnpgbe_hw *hw,
 		return -EIO;
 
 	if (mutex_lock_interruptible(&hw->mbx.lock)) {
-		rnpgbe_err("[%s] get mbx lock failed opcode:0x%x\n", __func__,
-			   req->opcode);
+		dev_err(HW_TO_DEV(hw),
+			"[%s] get mbx lock failed opcode:0x%x\n",
+			__func__, req->opcode);
 		return -EAGAIN;
 	}
 
-	rnpgbe_logd(LOG_MBX_LOCK, "%s %d lock:%p hw:%p opcode:0x%x\n", __func__,
-		    hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
+	dev_dbg(HW_TO_DEV(hw), "%s %d lock:%p hw:%p opcode:0x%x\n",
+		__func__, hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
 
 try_again:
 	retry--;
 	if (retry < 0) {
 		mutex_unlock(&hw->mbx.lock);
-		rnpgbe_err("%s: write_posted failed! err:0x%x opcode:0x%x\n",
-			   __func__, err, req->opcode);
+		dev_err(HW_TO_DEV(hw),
+			"%s: write_posted failed! err:0x%x opcode:0x%x\n",
+			__func__, err, req->opcode);
 		return -EIO;
 	}
 
@@ -78,61 +81,82 @@ static void rnpgbe_link_stat_mark_disable(struct rnpgbe_hw *hw)
 
 static int rnpgbe_mbx_fw_post_req(struct rnpgbe_hw *hw,
 				  struct mbx_fw_cmd_req *req,
-				  struct mbx_req_cookie *cookie)
+				  struct mbx_req_cookie *cookie,
+				  int priv_len, void *priv,
+				  unsigned long timeout)
 {
 	struct rnpgbe_adapter *adpt = hw->back;
+	unsigned long waited;
+	unsigned long flags;
+	struct device *dev = &hw->pdev->dev;
 	int err = 0;
 	int length;
+	u64 token;
 
 	/* if pcie off, nothing todo */
 	if (pci_device_check_offline(hw->pdev))
 		return -EIO;
 
-	cookie->errcode = 0;
-	cookie->done = 0;
-	//init_waitqueue_head(&cookie->wait);
-
 	if (mutex_lock_interruptible(&hw->mbx.lock)) {
-		rnpgbe_err("[%s] wait mbx lock timeout opcode:0x%x\n", __func__,
-			   req->opcode);
+		dev_err(dev, "[%s] wait mbx lock timeout opcode:0x%x\n",
+			__func__, req->opcode);
 		return -EAGAIN;
 	}
 
-	rnpgbe_logd(LOG_MBX_LOCK, "%s %d lock:%p hw:%p opcode:0x%x\n", __func__,
-		    hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
+	reinit_completion(&cookie->comp);
+	spin_lock_irqsave(&hw->mbx.cookie_lock, flags);
+	token = ++hw->mbx.cookie_token;
+	if (!token)
+		token = ++hw->mbx.cookie_token;
+	hw->mbx.cookie_active = token;
+	hw->mbx.cookie_done = 0;
+	hw->mbx.cookie_active_valid = true;
+	cookie->errcode = 0;
+	cookie->priv_len = priv_len;
+	spin_unlock_irqrestore(&hw->mbx.cookie_lock, flags);
+	req->cookie_lo = cpu_to_le32(lower_32_bits(token));
+	req->cookie_hi = cpu_to_le32(upper_32_bits(token));
+
+	dev_dbg(dev, "%s %d lock:%p hw:%p opcode:0x%x\n",
+		__func__, hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
 
 	length = (le16_to_cpu(req->datalen) + MBX_REQ_HDR_LEN) / 4;
 	err = rnpgbe_write_mbx(hw, (u32 *)req,
 			       length, MBX_FW);
 	if (err) {
-		rnpgbe_err("rnpgbe_write_mbx failed! err:%d opcode:0x%x\n", err,
-			   req->opcode);
-		mutex_unlock(&hw->mbx.lock);
-		return err;
+		dev_err(dev, "rnpgbe_write_mbx failed! err:%d opcode:0x%x\n",
+			err, req->opcode);
+		goto out_invalidate;
 	}
 
-	if (cookie->timeout_jiffes != 0) {
-		err = wait_event_timeout(cookie->wait,
-					 cookie->done == 1,
-					 cookie->timeout_jiffes);
-		if (err == 0) {
-			pr_debug("timeout?\n");
-			rnpgbe_err("[%s] %s failed! pfvfnum:0x%x hw:%p timeout err:%d opcode:%x\n",
-				   adpt->name, __func__, hw->pfvfnum, hw, err,
-				   req->opcode);
-			err = -ETIME;
-		} else {
-			err = 0;
-		}
+	waited = wait_for_completion_timeout(&cookie->comp, timeout);
+	spin_lock_irqsave(&hw->mbx.cookie_lock, flags);
+	if (hw->mbx.cookie_done == token) {
+		err = cookie->errcode;
+		if (!err && priv_len)
+			memcpy(priv, cookie->priv, priv_len);
+	} else if (hw->mbx.cookie_active_valid &&
+		   hw->mbx.cookie_active == token) {
+		hw->mbx.cookie_active_valid = false;
+		err = -ETIME;
 	} else {
-		wait_event_interruptible(cookie->wait, cookie->done == 1);
+		err = -EIO;
 	}
+	spin_unlock_irqrestore(&hw->mbx.cookie_lock, flags);
+
+	if (!waited && err == -ETIME)
+		dev_err(dev, "[%s] %s timed out! pfvfnum:0x%x hw:%p opcode:0x%x\n",
+			adpt->name, __func__, hw->pfvfnum, hw, req->opcode);
 
 	mutex_unlock(&hw->mbx.lock);
+	return err;
 
-	if (cookie->errcode)
-		err = cookie->errcode;
-
+out_invalidate:
+	spin_lock_irqsave(&hw->mbx.cookie_lock, flags);
+	if (hw->mbx.cookie_active_valid && hw->mbx.cookie_active == token)
+		hw->mbx.cookie_active_valid = false;
+	spin_unlock_irqrestore(&hw->mbx.cookie_lock, flags);
+	mutex_unlock(&hw->mbx.lock);
 	return err;
 }
 
@@ -143,10 +167,11 @@ static int rnpgbe_fw_send_cmd_wait(struct rnpgbe_hw *hw,
 	int retry_cnt = 3;
 	int length;
 	int err;
+	struct device *dev = &hw->pdev->dev;
 
 	if (!hw || !req || !reply || !hw->mbx.ops.read_posted) {
-		rnpgbe_err("error: hw:%p req:%p reply:%p\n", hw, req,
-			   reply);
+		dev_err(dev, "error: hw:%p req:%p reply:%p\n",
+			hw, req, reply);
 		return -EINVAL;
 	}
 
@@ -155,18 +180,18 @@ static int rnpgbe_fw_send_cmd_wait(struct rnpgbe_hw *hw,
 		return -EIO;
 
 	if (mutex_lock_interruptible(&hw->mbx.lock)) {
-		rnpgbe_err("[%s] get mbx lock failed opcode:0x%x\n", __func__,
-			   req->opcode);
+		dev_err(dev, "[%s] get mbx lock failed opcode:0x%x\n",
+			__func__, req->opcode);
 		return -EAGAIN;
 	}
 
-	rnpgbe_logd(LOG_MBX_LOCK, "%s %d lock:%p hw:%p opcode:0x%x\n", __func__,
-		    hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
+	dev_dbg(dev, "%s %d lock:%p hw:%p opcode:0x%x\n",
+		__func__, hw->pfvfnum, &hw->mbx.lock, hw, req->opcode);
 	length = (le16_to_cpu(req->datalen) + MBX_REQ_HDR_LEN) / 4;
 	err = hw->mbx.ops.write_posted(hw, (u32 *)req, length, MBX_FW);
 	if (err) {
-		rnpgbe_err("%s: write_posted failed! err:0x%x opcode:0x%x\n",
-			   __func__, err, req->opcode);
+		dev_err(dev, "%s: write_posted failed! err:0x%x opcode:0x%x\n",
+			__func__, err, req->opcode);
 		mutex_unlock(&hw->mbx.lock);
 		return err;
 	}
@@ -181,8 +206,8 @@ retry:
 	err = hw->mbx.ops.read_posted(hw, (u32 *)reply, sizeof(*reply) / 4,
 				      MBX_FW);
 	if (err) {
-		rnpgbe_err("%s: read_posted failed! err:0x%x opcode:0x%x\n",
-			   __func__, err, req->opcode);
+		dev_err(dev, "%s: read_posted failed! err:0x%x opcode:0x%x\n",
+			__func__, err, req->opcode);
 		mutex_unlock(&hw->mbx.lock);
 		return err;
 	}
@@ -192,8 +217,8 @@ retry:
 	mutex_unlock(&hw->mbx.lock);
 
 	if (reply->error_code) {
-		rnpgbe_err("%s: reply err:0x%x req:0x%x\n", __func__,
-			   reply->error_code, req->opcode);
+		dev_err(dev, "%s: reply err:0x%x req:0x%x\n",
+			__func__, reply->error_code, req->opcode);
 		return -le16_to_cpu(reply->error_code);
 	}
 	return 0;
@@ -204,26 +229,25 @@ int rnpgbe_mbx_get_lane_stat(struct rnpgbe_hw *hw)
 	struct rnpgbe_adapter *adpt = hw->back;
 	struct mbx_req_cookie *cookie = NULL;
 	struct mbx_fw_cmd_reply reply;
+	struct lane_stat_data lane;
 	struct mbx_fw_cmd_req req;
 	struct lane_stat_data *st;
+	struct device *dev = &hw->pdev->dev;
 	int err = 0;
 
 	memset(&req, 0, sizeof(req));
 
 	if (hw->mbx.other_irq_enabled) {
-		cookie = mbx_cookie_zalloc(sizeof(struct lane_stat_data));
+		//cookie = mbx_cookie_zalloc(sizeof(struct lane_stat_data));
+		cookie = &hw->mbx.cookie;
 
-		if (!cookie) {
-			rnpgbe_err("%s: no memory\n", __func__);
-			return -ENOMEM;
-		}
-
-		st = (struct lane_stat_data *)cookie->priv;
+		st = &lane;
 		build_get_lane_status_req(&req, hw->nr_lane, cookie);
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, sizeof(*st), st,
+					     5 * HZ);
 
 		if (err) {
-			rnpgbe_err("%s: error:%d\n", __func__, err);
+			dev_err(dev, "%s: error:%d\n", __func__, err);
 			goto quit;
 		}
 	} else {
@@ -232,7 +256,7 @@ int rnpgbe_mbx_get_lane_stat(struct rnpgbe_hw *hw)
 		build_get_lane_status_req(&req, hw->nr_lane, &req);
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
 		if (err) {
-			rnpgbe_err("%s: 1 error:%d\n", __func__, err);
+			dev_err(dev, "%s: 1 error:%d\n", __func__, err);
 			goto quit;
 		}
 		st = (struct lane_stat_data *)&reply.data;
@@ -249,7 +273,7 @@ int rnpgbe_mbx_get_lane_stat(struct rnpgbe_hw *hw)
 	hw->advertised_link = le32_to_cpu(st->advertised_link);
 	hw->tp_mdx = st->st_host.tp_mdx;
 quit:
-	kfree(cookie);
+	//kfree(cookie);
 	return err;
 }
 
@@ -263,15 +287,16 @@ int rnpgbe_mbx_fw_reset_phy(struct rnpgbe_hw *hw)
 	memset(&reply, 0, sizeof(reply));
 
 	if (hw->mbx.other_irq_enabled) {
-		struct mbx_req_cookie *cookie = mbx_cookie_zalloc(0);
+		//struct mbx_req_cookie *cookie = mbx_cookie_zalloc(0);
+		struct mbx_req_cookie *cookie = &hw->mbx.cookie;
 
-		if (!cookie)
-			return -ENOMEM;
+		//if (!cookie)
+		//	return -ENOMEM;
 
 		build_reset_phy_req(&req, cookie);
 
-		ret = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
-		kfree(cookie);
+		ret = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL, 5 * HZ);
+		//kfree(cookie);
 		return ret;
 
 	} else {
@@ -286,26 +311,24 @@ int rnpgbe_maintain_req(struct rnpgbe_hw *hw, int cmd, int arg0,
 {
 	struct mbx_req_cookie *cookie = NULL;
 	struct mbx_fw_cmd_reply reply;
+	u64 address = dma_phy_addr;
 	struct mbx_fw_cmd_req req;
 	int err;
-	u64 address = dma_phy_addr;
 
-	cookie = mbx_cookie_zalloc(0);
-	if (!cookie)
-		return -ENOMEM;
+	//cookie = mbx_cookie_zalloc(0);
+	cookie = &hw->mbx.cookie;
 
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
-	cookie->timeout_jiffes = 60 * HZ;
-
 	build_maintain_req(&req, cookie, cmd, arg0, req_data_bytes, reply_bytes,
 			   address & 0xffffffff,
 			   (address >> 32) & 0xffffffff);
 
 	if (hw->mbx.other_irq_enabled) {
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL,
+					     60 * HZ);
 	} else {
-		int old_mbx_timeout = hw->mbx.timeout;
+		u32 old_mbx_timeout = hw->mbx.timeout;
 
 		hw->mbx.timeout =
 			(60 * 1000 * 1000) / hw->mbx.usec_delay;
@@ -313,7 +336,7 @@ int rnpgbe_maintain_req(struct rnpgbe_hw *hw, int cmd, int arg0,
 		hw->mbx.timeout = old_mbx_timeout;
 	}
 
-	kfree(cookie);
+	//kfree(cookie);
 
 	return (err) ? -EIO : 0;
 }
@@ -323,43 +346,43 @@ int rnpgbe_fw_get_macaddr(struct rnpgbe_hw *hw, int pfvfnum, u8 *mac_addr,
 {
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
+	struct mac_addr mac;
 	int err;
 
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
 
 	if (!mac_addr) {
-		rnpgbe_err("%s: mac_addr is null\n", __func__);
+		dev_err(HW_TO_DEV(hw), "%s: mac_addr is null\n", __func__);
 		return -EINVAL;
 	}
 
 	if (hw->mbx.other_irq_enabled) {
-		struct mbx_req_cookie *cookie =
-			mbx_cookie_zalloc(sizeof(reply.mac_addr));
-		struct mac_addr *mac = (struct mac_addr *)cookie->priv;
-
-		if (!cookie)
-			return -ENOMEM;
+		struct mbx_req_cookie *cookie = &hw->mbx.cookie;
+			//mbx_cookie_zalloc(sizeof(reply.mac_addr));
 
 		build_get_macaddress_req(&req, 1 << nr_lane, pfvfnum, cookie);
 
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie,
+					     sizeof(reply.mac_addr), &mac,
+					     5 * HZ);
 		if (err) {
-			kfree(cookie);
+			//kfree(cookie);
 			return err;
 		}
 
-		if ((1 << nr_lane) & le32_to_cpu(mac->lanes))
-			memcpy(mac_addr, mac->addrs[nr_lane].mac, 6);
+		if ((1 << nr_lane) & le32_to_cpu(mac.lanes))
+			memcpy(mac_addr, mac.addrs[nr_lane].mac, 6);
 
-		kfree(cookie);
+		//kfree(cookie);
 		return 0;
 
 	} else {
 		build_get_macaddress_req(&req, 1 << nr_lane, pfvfnum, &req);
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
 		if (err) {
-			rnpgbe_err("%s: failed. err:%d\n", __func__, err);
+			dev_err(HW_TO_DEV(hw),
+				"%s: failed. err:%d\n", __func__, err);
 			return err;
 		}
 
@@ -377,35 +400,33 @@ static int rnpgbe_mbx_sfp_read(struct rnpgbe_hw *hw, int sfp_i2c_addr, int reg,
 {
 	struct mbx_fw_cmd_req req;
 	int nr_lane = hw->nr_lane;
-	int err = -EIO;
+	int err;
 
 	if (cnt > MBX_SFP_READ_MAX_CNT || !out_buf) {
-		rnpgbe_err("%s: cnt:%d should <= %d out_buf:%p\n", __func__,
-			   cnt, MBX_SFP_READ_MAX_CNT, out_buf);
+		dev_err(HW_TO_DEV(hw), "%s: cnt:%d should <= %d out_buf:%p\n",
+			__func__, cnt, MBX_SFP_READ_MAX_CNT, out_buf);
 		return -EINVAL;
 	}
 
 	memset(&req, 0, sizeof(req));
 
 	if (hw->mbx.other_irq_enabled) {
-		struct mbx_req_cookie *cookie = mbx_cookie_zalloc(cnt);
-
-		if (!cookie)
-			return -ENOMEM;
+		//struct mbx_req_cookie *cookie = mbx_cookie_zalloc(cnt);
+		struct mbx_req_cookie *cookie = &hw->mbx.cookie;
 
 		build_mbx_sfp_read(&req, nr_lane, sfp_i2c_addr, reg, cnt,
 				   cookie);
 
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, cnt, out_buf,
+					     5 * HZ);
 		if (err) {
-			kfree(cookie);
+			//kfree(cookie);
 			return err;
 
 		} else {
-			memcpy(out_buf, cookie->priv, cnt);
 			err = 0;
 		}
-		kfree(cookie);
+		//kfree(cookie);
 	} else {
 		struct mbx_fw_cmd_reply reply;
 
@@ -432,7 +453,7 @@ int rnpgbe_mbx_sfp_module_eeprom_info(struct rnpgbe_hw *hw, int sfp_addr,
 						      left;
 		err = rnpgbe_mbx_sfp_read(hw, sfp_addr, reg, cnt, buf);
 		if (err) {
-			rnpgbe_err("%s: error:%d\n", __func__, err);
+			dev_err(HW_TO_DEV(hw), "%s: error:%d\n", __func__, err);
 			return err;
 		}
 		reg += cnt;
@@ -461,7 +482,8 @@ int rnpgbe_mbx_fw_reg_read(struct rnpgbe_hw *hw, int fw_reg)
 {
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
-	int err, ret = 0xffffffff;
+	__le32 value;
+	int err, ret = -1;
 
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
@@ -470,22 +492,26 @@ int rnpgbe_mbx_fw_reg_read(struct rnpgbe_hw *hw, int fw_reg)
 		return -EOPNOTSUPP;
 
 	if (hw->mbx.other_irq_enabled) {
-		struct mbx_req_cookie *cookie =
-			mbx_cookie_zalloc(sizeof(reply.r_reg));
+		//struct mbx_req_cookie *cookie =
+		//	mbx_cookie_zalloc(sizeof(reply.r_reg));
+		struct mbx_req_cookie *cookie = &hw->mbx.cookie;
 
 		build_readreg_req(&req, fw_reg, cookie);
 
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie,
+					     sizeof(reply.r_reg.value[0]), &value,
+					     5 * HZ);
 		if (err) {
-			kfree(cookie);
+			//kfree(cookie);
 			return ret;
 		}
-		ret = ((int *)(cookie->priv))[0];
+		ret = le32_to_cpu(value);
 	} else {
 		build_readreg_req(&req, fw_reg, &reply);
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
 		if (err) {
-			rnpgbe_err("%s: failed. err:%d\n", __func__, err);
+			dev_err(HW_TO_DEV(hw),
+				"%s: failed. err:%d\n", __func__, err);
 			return err;
 		}
 		ret = le32_to_cpu(reply.r_reg.value[0]);
@@ -547,34 +573,33 @@ int rnpgbe_mbx_lldp_set(struct rnpgbe_hw *hw, u32 enable)
 int rnpgbe_mbx_lldp_get(struct rnpgbe_hw *hw)
 {
 	struct mbx_req_cookie *cookie = NULL;
-	struct get_lldp_reply *get_lldp;
+	struct get_lldp_reply get_lldp = { 0 };
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
 	int err;
 
-	cookie = mbx_cookie_zalloc(sizeof(*get_lldp));
-	if (!cookie)
-		return -ENOMEM;
-	get_lldp = (struct get_lldp_reply *)cookie->priv;
-
+	//cookie = mbx_cookie_zalloc(sizeof(*get_lldp));
+	cookie = &hw->mbx.cookie;
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
 
 	build_get_lldp_req(&req, cookie, hw->nr_lane);
 
 	if (hw->mbx.other_irq_enabled) {
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie,
+					     sizeof(get_lldp), &get_lldp,
+					     5 * HZ);
 	} else {
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
-		get_lldp = &reply.get_lldp;
+		get_lldp = reply.get_lldp;
 	}
 
 	if (err == 0) {
-		hw->lldp_status.enable = le32_to_cpu(get_lldp->value);
-		hw->lldp_status.interval = le32_to_cpu(get_lldp->interval);
+		hw->lldp_status.enable = le32_to_cpu(get_lldp.value);
+		hw->lldp_status.interval = le32_to_cpu(get_lldp.interval);
 	}
 
-	kfree(cookie);
+	//kfree(cookie);
 
 	return err ? -err : 0;
 }
@@ -595,34 +620,33 @@ int rnpgbe_mbx_set_dump(struct rnpgbe_hw *hw, int flag)
 int rnpgbe_mbx_get_dump_flags(struct rnpgbe_hw *hw)
 {
 	struct mbx_req_cookie *cookie = NULL;
-	struct get_dump_reply *get_dump;
+	struct get_dump_reply get_dump = { 0 };
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
 	int err;
 
-	cookie = mbx_cookie_zalloc(sizeof(*get_dump));
-	if (!cookie)
-		return -ENOMEM;
-	get_dump = (struct get_dump_reply *)cookie->priv;
-
+	//cookie = mbx_cookie_zalloc(sizeof(*get_dump));
+	cookie = &hw->mbx.cookie;
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
 
 	build_get_dump_req(&req, cookie, hw->nr_lane, 0, 0, 0);
 
 	if (hw->mbx.other_irq_enabled) {
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie,
+					     sizeof(get_dump), &get_dump,
+					     5 * HZ);
 	} else {
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
-		get_dump = &reply.get_dump;
+		get_dump = reply.get_dump;
 	}
 
 	if (err == 0) {
-		hw->dump.version = le32_to_cpu(get_dump->version);
-		hw->dump.flag = le32_to_cpu(get_dump->flags);
-		hw->dump.len = le32_to_cpu(get_dump->bytes);
+		hw->dump.version = le32_to_cpu(get_dump.version);
+		hw->dump.flag = le32_to_cpu(get_dump.flags);
+		hw->dump.len = le32_to_cpu(get_dump.bytes);
 	}
-	kfree(cookie);
+	//kfree(cookie);
 
 	return err ? -err : 0;
 }
@@ -632,18 +656,14 @@ int rnpgbe_mbx_get_dump(struct rnpgbe_hw *hw, int flags, u32 *data_out,
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
 	struct mbx_req_cookie *cookie = NULL;
-	struct get_dump_reply *get_dump;
 	int ram_size = mbx->share_size;
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
 	int i, offset = 0;
 	int err;
 
-	cookie = mbx_cookie_zalloc(sizeof(*get_dump));
-	if (!cookie)
-		return -ENOMEM;
-
-	get_dump = (struct get_dump_reply *)cookie->priv;
+	//cookie = mbx_cookie_zalloc(sizeof(*get_dump));
+	cookie = &hw->mbx.cookie;
 
 	memset(&req, 0, sizeof(req));
 	memset(&reply, 0, sizeof(reply));
@@ -653,10 +673,10 @@ int rnpgbe_mbx_get_dump(struct rnpgbe_hw *hw, int flags, u32 *data_out,
 				   ram_size);
 
 		if (hw->mbx.other_irq_enabled) {
-			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL,
+						     5 * HZ);
 		} else {
 			err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
-			get_dump = &reply.get_dump;
 		}
 
 		if (err == 0 && data_out) {
@@ -677,7 +697,7 @@ int rnpgbe_mbx_get_dump(struct rnpgbe_hw *hw, int flags, u32 *data_out,
 
 	} while (offset < bytes);
 
-	kfree(cookie);
+	//kfree(cookie);
 
 	return err ? -err : 0;
 }
@@ -695,11 +715,13 @@ int rnpgbe_fw_update(struct rnpgbe_hw *hw, int partition, const u8 *fw_bin,
 	int err = 0;
 	int i;
 
-	cookie = mbx_cookie_zalloc(0);
-	if (!cookie) {
-		dev_err(&hw->pdev->dev, "%s: no memory:%d!", __func__, 0);
-		return -ENOMEM;
+	if (rnpgbe_uart_is_open(hw->pdev)) {
+		dev_err(&hw->pdev->dev, "Virtual UART is open, cannot update firmware");
+		return -EBUSY;
 	}
+
+	//cookie = mbx_cookie_zalloc(0);
+	cookie = &hw->mbx.cookie;
 
 	/* if bytes more than ram_size, we update header at last */
 	if (bytes > ram_size) {
@@ -717,9 +739,10 @@ int rnpgbe_fw_update(struct rnpgbe_hw *hw, int partition, const u8 *fw_bin,
 
 			build_fw_update_gbe_req(&req, cookie, partition, 0);
 			if (hw->mbx.other_irq_enabled) {
-				err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+				err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL,
+							     20 * HZ);
 			} else {
-				int old_mbx_timeout = hw->mbx.timeout;
+				u32 old_mbx_timeout = hw->mbx.timeout;
 
 				hw->mbx.timeout = (20 * 1000 * 1000) /
 					hw->mbx.usec_delay; // wait 20s
@@ -739,9 +762,10 @@ int rnpgbe_fw_update(struct rnpgbe_hw *hw, int partition, const u8 *fw_bin,
 
 		build_fw_update_gbe_req(&req, cookie, partition, offset);
 		if (hw->mbx.other_irq_enabled) {
-			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL,
+						     20 * HZ);
 		} else {
-			int old_mbx_timeout = hw->mbx.timeout;
+			u32 old_mbx_timeout = hw->mbx.timeout;
 
 			hw->mbx.timeout = (20 * 1000 * 1000) /
 					  hw->mbx.usec_delay; // wait 20s
@@ -765,9 +789,10 @@ int rnpgbe_fw_update(struct rnpgbe_hw *hw, int partition, const u8 *fw_bin,
 
 		build_fw_update_gbe_req(&req, cookie, partition, offset);
 		if (hw->mbx.other_irq_enabled) {
-			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+			err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, 0, NULL,
+						     20 * HZ);
 		} else {
-			int old_mbx_timeout = hw->mbx.timeout;
+			u32 old_mbx_timeout = hw->mbx.timeout;
 
 			hw->mbx.timeout = (20 * 1000 * 1000) /
 					  hw->mbx.usec_delay; // wait 20s
@@ -843,8 +868,34 @@ int rnpgbe_mbx_ifinsmod(struct rnpgbe_hw *hw, int status)
 
 	mutex_unlock(&hw->mbx.lock);
 
-	rnpgbe_logd(LOG_MBX_IFUP_DOWN, "%s: lane:%d status:%d\n", __func__,
-		    hw->nr_lane, status);
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d status:%d\n",
+		__func__, hw->nr_lane, status);
+
+	return err;
+}
+
+int rnpgbe_mbx_ifuart(struct rnpgbe_hw *hw, int status)
+{
+	struct mbx_fw_cmd_reply reply;
+	struct mbx_fw_cmd_req req;
+	int length;
+	int err;
+
+	memset(&req, 0, sizeof(req));
+	memset(&reply, 0, sizeof(reply));
+
+	build_ifuart(&req, hw->nr_lane, status);
+
+	if (mutex_lock_interruptible(&hw->mbx.lock))
+		return -EAGAIN;
+	length = (le16_to_cpu(req.datalen) + MBX_REQ_HDR_LEN) / 4;
+	err = hw->mbx.ops.write_posted(hw, (u32 *)&req, length,
+					       MBX_FW);
+
+	mutex_unlock(&hw->mbx.lock);
+
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d status:%d\n",
+		__func__, hw->nr_lane, status);
 
 	return err;
 }
@@ -866,8 +917,8 @@ int rnpgbe_mbx_ifsuspuse(struct rnpgbe_hw *hw, int status)
 	length = (le16_to_cpu(req.datalen) + MBX_REQ_HDR_LEN) / 4;
 	err = hw->mbx.ops.write_posted(hw, (u32 *)&req, length, MBX_FW);
 	mutex_unlock(&hw->mbx.lock);
-	rnpgbe_logd(LOG_MBX_IFUP_DOWN, "%s: lane:%d status:%d\n", __func__,
-		    hw->nr_lane, status);
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d status:%d\n",
+		__func__, hw->nr_lane, status);
 
 	return err;
 }
@@ -891,8 +942,33 @@ int rnpgbe_mbx_ifforce_control_mac(struct rnpgbe_hw *hw, int status)
 
 	mutex_unlock(&hw->mbx.lock);
 
-	rnpgbe_logd(LOG_MBX_IFUP_DOWN, "%s: lane:%d status:%d\n", __func__,
-		    hw->nr_lane, status);
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d status:%d\n",
+		__func__, hw->nr_lane, status);
+
+	return err;
+}
+
+int rnpgbe_mbx_ifjitter_control_phy(struct rnpgbe_hw *hw, int status)
+{
+	struct mbx_fw_cmd_reply reply;
+	struct mbx_fw_cmd_req req;
+	int length;
+	int err;
+
+	memset(&req, 0, sizeof(req));
+	memset(&reply, 0, sizeof(reply));
+
+	build_ifjitter(&req, hw->nr_lane, status);
+
+	if (mutex_lock_interruptible(&hw->mbx.lock))
+		return -EAGAIN;
+	length = (le16_to_cpu(req.datalen) + MBX_REQ_HDR_LEN) / 4;
+	err = hw->mbx.ops.write_posted(hw, (u32 *)&req, length, MBX_FW);
+
+	mutex_unlock(&hw->mbx.lock);
+
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d status:%d err:%d\n", __func__,
+		hw->nr_lane, status, err);
 
 	return err;
 }
@@ -938,8 +1014,8 @@ int rnpgbe_mbx_ifup_down(struct rnpgbe_hw *hw, int up)
 
 	mutex_unlock(&hw->mbx.lock);
 
-	rnpgbe_logd(LOG_MBX_IFUP_DOWN, "%s: lane:%d up:%d\n", __func__,
-		    hw->nr_lane, up);
+	dev_dbg(HW_TO_DEV(hw), "%s: lane:%d up:%d\n",
+		__func__, hw->nr_lane, up);
 
 	if (up)
 		rnpgbe_link_stat_mark_reset(hw);
@@ -1047,9 +1123,17 @@ int rnpgbe_mbx_get_capability(struct rnpgbe_hw *hw, struct rnpgbe_info *info)
 			hw->force_cap = 1;
 		}
 
+		/* 1.1.8.0 later can get jitter protect from fw */
+		if (hw->fw_version > 0x01010800) {
+			hw->jitter_en = ability.e.link_jitter_protect;
+			hw->jitter_cap = 1;
+		}
 		/* 0.1.6.0 can get trim valid from hw */
 		if (hw->fw_version >= 0x00010600)
 			hw->trim_valid = (le16_to_cpu(ability.nic_mode) & 0x8) ? 1 : 0;
+
+		hw->virt_uart = ability.e.virt_uart_en;
+
 		return 0;
 	}
 
@@ -1062,31 +1146,35 @@ int rnpgbe_mbx_get_temp(struct rnpgbe_hw *hw, int *voltage)
 	struct mbx_req_cookie *cookie = NULL;
 	struct mbx_fw_cmd_reply reply;
 	struct mbx_fw_cmd_req req;
+	struct get_temp temp_data;
 	struct get_temp *temp;
 	int temp_v = 0;
+	int err;
 
-	cookie = mbx_cookie_zalloc(sizeof(*temp));
-	if (!cookie)
-		return -ENOMEM;
-	temp = (struct get_temp *)cookie->priv;
+	//cookie = mbx_cookie_zalloc(sizeof(*temp));
+	cookie = &hw->mbx.cookie;
+	temp = &temp_data;
 
 	memset(&req, 0, sizeof(req));
 
 	build_get_temp(&req, cookie);
 
 	if (hw->mbx.other_irq_enabled) {
-		rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, sizeof(*temp),
+					     temp, 5 * HZ);
 	} else {
 		memset(&reply, 0, sizeof(reply));
-		rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
+		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
 		temp = &reply.get_temp;
 	}
+	if (err)
+		return err;
 
 	if (voltage)
 		*voltage = le32_to_cpu(temp->voltage);
 	temp_v = le32_to_cpu(temp->temp);
 
-	kfree(cookie);
+	//kfree(cookie);
 	return temp_v;
 }
 
@@ -1123,7 +1211,7 @@ static void rnpgbe_link_stat_mark(struct rnpgbe_hw *hw, int up)
 		v &= ~BIT(0);
 	}
 	/* we should update lldp_status */
-	if (hw->fw_version >= 0x00010500) {
+	if ((hw->fw_version & 0x7fffffff) >= 0x00010500) {
 		if (adapter->priv_flags & RNP_PRIV_FLAG_LLDP)
 			v |= BIT(6);
 		else
@@ -1139,12 +1227,12 @@ static inline int rnpgbe_mbx_fw_req_handler(struct rnpgbe_adapter *adapter,
 
 	switch (le16_to_cpu(req->opcode)) {
 	case LINK_STATUS_EVENT:
-		rnpgbe_logd(LOG_LINK_EVENT,
-			    "[LINK_STATUS_EVENT:0x%x] %s:link changed: changed_lane:0x%x, "
-			    "status:0x%x, speed:%d, duplex:%d\n",
-			    req->opcode, adapter->name, req->link_stat.changed_lanes,
-			    req->link_stat.lane_status, req->link_stat.st[0].speed,
-			    req->link_stat.st[0].duplex);
+		dev_dbg(HW_TO_DEV(hw),
+			"[LINK_STATUS_EVENT:0x%x] %s:link changed: changed_lane:0x%x, status:0x%x, speed:%d, duplex:%d\n",
+			req->opcode, adapter->name,
+			req->link_stat.changed_lanes,
+			req->link_stat.lane_status, req->link_stat.st[0].speed,
+			req->link_stat.st[0].duplex);
 
 		if (req->link_stat.lane_status)
 			adapter->hw.link = 1;
@@ -1196,23 +1284,36 @@ static inline int rnpgbe_mbx_fw_req_handler(struct rnpgbe_adapter *adapter,
 static inline int rnpgbe_mbx_fw_reply_handler(struct rnpgbe_adapter *adapter,
 					      struct mbx_fw_cmd_reply *reply)
 {
+	struct rnpgbe_hw *hw = &adapter->hw;
 	struct mbx_req_cookie *cookie;
+	unsigned long flags;
+	u64 token;
 
-	cookie = reply->cookie;
-	if (!cookie || cookie->magic != COOKIE_MAGIC)
-		return -EIO;
+	cookie = &hw->mbx.cookie;
+	token = (u64)le32_to_cpu(reply->cookie_lo) |
+		((u64)le32_to_cpu(reply->cookie_hi) << 32);
+
+	spin_lock_irqsave(&hw->mbx.cookie_lock, flags);
+	if (!hw->mbx.cookie_active_valid ||
+	    hw->mbx.cookie_active != token) {
+		spin_unlock_irqrestore(&hw->mbx.cookie_lock, flags);
+		return 0;
+	}
 
 	if (cookie->priv_len > 0)
 		memcpy(cookie->priv, reply->data, cookie->priv_len);
 
-	cookie->done = 1;
+	//cookie->done = 1;
 
 	if (le16_to_cpu(reply->flags) & FLAGS_ERR)
 		cookie->errcode = le16_to_cpu(reply->error_code);
 	else
 		cookie->errcode = 0;
 
-	wake_up(&cookie->wait);
+	hw->mbx.cookie_done = token;
+	hw->mbx.cookie_active_valid = false;
+	complete(&cookie->comp);
+	spin_unlock_irqrestore(&hw->mbx.cookie_lock, flags);
 
 	return 0;
 }
@@ -1231,9 +1332,8 @@ static inline int rnpgbe_rcv_msg_from_fw(struct rnpgbe_adapter *adapter)
 		return retval;
 	}
 
-	rnpgbe_logd(LOG_MBX_MSG_IN,
-		    "msg from fw: msg[0]=0x%08x_0x%08x_0x%08x_0x%08x\n",
-		    msgbuf[0], msgbuf[1], msgbuf[2], msgbuf[3]);
+	dev_dbg(dev, "msg from fw: msg[0]=0x%08x_0x%08x_0x%08x_0x%08x\n",
+		msgbuf[0], msgbuf[1], msgbuf[2], msgbuf[3]);
 
 	/* this is a message we already processed, do nothing */
 	if (((unsigned short *)msgbuf)[0] & FLAGS_DD)
@@ -1308,25 +1408,24 @@ int rnpgbe_mbx_phy_pause_get(struct rnpgbe_hw *hw, u32 *pause_mode)
 {
 	struct mbx_req_cookie *cookie = NULL;
 	struct mbx_fw_cmd_reply reply;
+	struct phy_pause_data pause;
 	struct mbx_fw_cmd_req req;
 	struct phy_pause_data *st;
-	int err = -EIO;
+	int err;
 
 	memset(&req, 0, sizeof(req));
 
 	if (hw->mbx.other_irq_enabled) {
-		cookie = mbx_cookie_zalloc(sizeof(struct lane_stat_data));
+	//	cookie = mbx_cookie_zalloc(sizeof(struct lane_stat_data));
+		cookie = &hw->mbx.cookie;
 
-		if (!cookie) {
-			rnpgbe_err("%s: no memory\n", __func__);
-			return -ENOMEM;
-		}
-
-		st = (struct phy_pause_data *)cookie->priv;
+		st = &pause;
 		build_get_phy_pause_req(&req, hw->nr_lane, cookie);
-		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie);
+		err = rnpgbe_mbx_fw_post_req(hw, &req, cookie, sizeof(*st), st,
+					     5 * HZ);
 		if (err) {
-			rnpgbe_err("%s: error:%d\n", __func__, err);
+			dev_err(HW_TO_DEV(hw),
+				"%s: error:%d\n", __func__, err);
 			goto quit;
 		}
 	} else {
@@ -1335,7 +1434,8 @@ int rnpgbe_mbx_phy_pause_get(struct rnpgbe_hw *hw, u32 *pause_mode)
 		build_get_phy_pause_req(&req, hw->nr_lane, &req);
 		err = rnpgbe_fw_send_cmd_wait(hw, &req, &reply);
 		if (err) {
-			rnpgbe_err("%s: 1 error:%d\n", __func__, err);
+			dev_err(HW_TO_DEV(hw),
+				"%s: 1 error:%d\n", __func__, err);
 			goto quit;
 		}
 		st = (struct phy_pause_data *)&reply.data;
@@ -1343,6 +1443,6 @@ int rnpgbe_mbx_phy_pause_get(struct rnpgbe_hw *hw, u32 *pause_mode)
 
 	*pause_mode = le32_to_cpu(st->pause_mode);
 quit:
-	kfree(cookie);
+	//kfree(cookie);
 	return err;
 }

@@ -21,7 +21,7 @@ static ssize_t rnpgbe_dbg_reg_ops_read(struct file *file, char __user *buffer,
 {
 	struct rnpgbe_adapter *adapter = file->private_data;
 	char *buf;
-	int len;
+	ssize_t len;
 
 	/* don't allow partial reads */
 	if (*ppos != 0)
@@ -43,6 +43,13 @@ static ssize_t rnpgbe_dbg_reg_ops_read(struct file *file, char __user *buffer,
 	return len;
 }
 
+static bool rnpgbe_dbg_reg_in_mmio(struct rnpgbe_adapter *adapter, u32 reg)
+{
+	/* hw->hw_addr covers the whole NIC BAR (BAR2), no per-PF offset */
+	return (u64)reg + sizeof(u32) <=
+	       pci_resource_len(adapter->pdev, RNP_NIC_BAR);
+}
+
 /**
  * rnpgbe_dbg_reg_ops_write - write into reg_ops datum
  * @file: the opened file
@@ -56,7 +63,8 @@ static ssize_t rnpgbe_dbg_reg_ops_write(struct file *file,
 {
 	struct rnpgbe_adapter *adapter = file->private_data;
 	struct rnpgbe_hw *hw = &adapter->hw;
-	int len;
+	struct device *dev = &adapter->pdev->dev;
+	ssize_t len;
 
 	/* don't allow partial writes */
 	if (*ppos != 0)
@@ -80,40 +88,57 @@ static ssize_t rnpgbe_dbg_reg_ops_write(struct file *file,
 		if (cnt == 2) {
 			if (reg >= 0x30000000) {
 				rnpgbe_mbx_reg_write(hw, reg, value);
-				e_dev_info("write: 0x%08x = 0x%08x\n", reg,
-					   value);
+				dev_dbg(dev, "write: 0x%08x = 0x%08x\n",
+					reg, value);
 			} else {
+				if (!rnpgbe_dbg_reg_in_mmio(adapter, reg)) {
+					dev_err(dev,
+						"write: 0x%08x beyond MMIO window\n",
+						reg);
+					return -EINVAL;
+				}
 				rnpgbe_wr_reg(hw->hw_addr + reg, value);
 				value = rnpgbe_rd_reg(hw->hw_addr + reg);
-				e_dev_info("write: 0x%08x = 0x%08x\n", reg,
-					   value);
+				dev_dbg(dev, "write: 0x%08x = 0x%08x\n",
+					reg, value);
 			}
 		} else {
-			e_dev_info("write <reg> <value>\n");
+			dev_dbg(dev, "write <reg> <value>\n");
 		}
 	} else if (strncmp(rnpgbe_dbg_reg_ops_buf, "read", 4) == 0) {
 		u32 reg, value;
-		int cnt;
+		int ret;
 
-		cnt = sscanf(&rnpgbe_dbg_reg_ops_buf[4], "%x", &reg);
-		if (cnt == 1) {
-			if (reg >= 0x30000000)
+		ret = kstrtou32(strim(&rnpgbe_dbg_reg_ops_buf[4]), 16, &reg);
+		if (!ret) {
+			if (reg >= 0x30000000) {
 				value = rnpgbe_mbx_fw_reg_read(hw, reg);
-			else
+			} else {
+				if (!rnpgbe_dbg_reg_in_mmio(adapter, reg)) {
+					dev_err(dev,
+						"read: 0x%08x beyond MMIO window\n",
+						reg);
+					snprintf(rnpgbe_dbg_reg_ops_buf,
+						 sizeof(rnpgbe_dbg_reg_ops_buf),
+						 "read 0x%08x: rejected, beyond MMIO window\n",
+						 reg);
+					return -EINVAL;
+				}
 				value = rnpgbe_rd_reg(hw->hw_addr + reg);
+			}
 
 			snprintf(rnpgbe_dbg_reg_ops_buf,
 				 sizeof(rnpgbe_dbg_reg_ops_buf),
 				 "0x%08x: 0x%08x", reg, value);
-			e_dev_info("read 0x%08x = 0x%08x\n", reg, value);
+			dev_dbg(dev, "read 0x%08x = 0x%08x\n", reg, value);
 		} else {
-			e_dev_info("read <reg>\n");
+			dev_dbg(dev, "read <reg>\n");
 		}
 	} else {
-		e_dev_info("Unknown command %s\n", rnpgbe_dbg_reg_ops_buf);
-		e_dev_info("Available commands:\n");
-		e_dev_info("   read <reg>\n");
-		e_dev_info("   write <reg> <value>\n");
+		dev_info(dev, "Unknown command %s\n", rnpgbe_dbg_reg_ops_buf);
+		dev_info(dev, "Available commands:\n");
+		dev_info(dev, "   read <reg>\n");
+		dev_info(dev, "   write <reg> <value>\n");
 	}
 	return count;
 }
@@ -140,7 +165,7 @@ static ssize_t rnpgbe_dbg_netdev_ops_read(struct file *file,
 {
 	struct rnpgbe_adapter *adapter = file->private_data;
 	char *buf;
-	int len;
+	ssize_t len;
 
 	/* don't allow partial reads */
 	if (*ppos != 0)
@@ -174,7 +199,8 @@ static ssize_t rnpgbe_dbg_netdev_ops_write(struct file *file,
 					   size_t count, loff_t *ppos)
 {
 	struct rnpgbe_adapter *adapter = file->private_data;
-	int len;
+	struct device *dev = &adapter->pdev->dev;
+	ssize_t len;
 
 	/* don't allow partial writes */
 	if (*ppos != 0)
@@ -191,17 +217,17 @@ static ssize_t rnpgbe_dbg_netdev_ops_write(struct file *file,
 	rnpgbe_dbg_netdev_ops_buf[len] = '\0';
 
 	if (strncmp(rnpgbe_dbg_netdev_ops_buf, "stat", 4) == 0) {
-		rnpgbe_info("adapter->stat=0x%lx\n", adapter->state);
-		rnpgbe_info("adapter->tx_timeout_count=%d\n",
-			    adapter->tx_timeout_count);
+		dev_dbg(dev, "adapter->stat=0x%lx\n", adapter->state);
+		dev_dbg(dev, "adapter->tx_timeout_count=%d\n",
+			adapter->tx_timeout_count);
 	} else if (strncmp(rnpgbe_dbg_netdev_ops_buf, "tx_timeout", 10) == 0) {
 		adapter->netdev->netdev_ops->ndo_tx_timeout(adapter->netdev,
 							    UINT_MAX);
-		e_dev_info("tx_timeout called\n");
+		dev_info(dev, "tx_timeout called\n");
 	} else {
-		e_dev_info("Unknown command: %s\n", rnpgbe_dbg_netdev_ops_buf);
-		e_dev_info("Available commands:\n");
-		e_dev_info("    tx_timeout\n");
+		dev_info(dev, "Unknown command: %s\n", rnpgbe_dbg_netdev_ops_buf);
+		dev_info(dev, "Available commands:\n");
+		dev_info(dev, "    tx_timeout\n");
 	}
 	return count;
 }
@@ -316,7 +342,7 @@ static ssize_t rnpgbe_dbg_netdev_temp_read(struct file *file,
 	struct rnpgbe_hw *hw = &adapter->hw;
 	int temp = 0, voltage = 0;
 	char *buf;
-	int len;
+	ssize_t len;
 
 	/* don't allow partial reads */
 	if (*ppos != 0)
@@ -353,6 +379,7 @@ static const struct file_operations rnpgbe_dbg_netdev_temp = {
 void rnpgbe_dbg_adapter_init(struct rnpgbe_adapter *adapter)
 {
 	const char *name = pci_name(adapter->pdev);
+	struct device *dev = &adapter->pdev->dev;
 	struct dentry *pfile;
 
 	adapter->rnpgbe_dbg_adapter = debugfs_create_dir(name, rnpgbe_dbg_root);
@@ -361,27 +388,27 @@ void rnpgbe_dbg_adapter_init(struct rnpgbe_adapter *adapter)
 					    adapter->rnpgbe_dbg_adapter,
 					    adapter, &rnpgbe_dbg_reg_ops_fops);
 		if (!pfile)
-			e_dev_err("debugfs reg_ops for %s failed\n", name);
+			dev_err(dev, "debugfs reg_ops for %s failed\n", name);
 		pfile = debugfs_create_file("netdev_ops", 0600,
 					    adapter->rnpgbe_dbg_adapter,
 					    adapter,
 					    &rnpgbe_dbg_netdev_ops_fops);
 		if (!pfile)
-			e_dev_err("debugfs netdev_ops for %s failed\n", name);
+			dev_err(dev, "debugfs netdev_ops for %s failed\n", name);
 
 		pfile = debugfs_create_file("temp", 0600,
 					    adapter->rnpgbe_dbg_adapter,
 					    adapter, &rnpgbe_dbg_netdev_temp);
 		if (!pfile)
-			e_dev_err("debugfs temp for %s failed\n", name);
+			dev_err(dev, "debugfs temp for %s failed\n", name);
 
 		pfile = debugfs_create_file("command", 0600,
 					    adapter->rnpgbe_dbg_adapter,
 					    adapter, &rnpgbe_dbg_command_fops);
 		if (!pfile)
-			e_dev_err("debugfs temp for command failed\n");
+			dev_err(dev, "debugfs temp for command failed\n");
 	} else {
-		e_dev_err("debugfs entry for %s failed\n", name);
+		dev_err(dev, "debugfs entry for %s failed\n", name);
 	}
 }
 

@@ -139,7 +139,7 @@ static int adjust_systime(void __iomem *ioaddr, u32 sec, u32 nsec, int add_sub,
 	}
 
 	writel(sec, ioaddr + PTP_STSUR);
-	value = (add_sub << RNP_PTP_STNSUR_ADDSUB_SHIFT) | nsec;
+	value = ((u32)!!add_sub << RNP_PTP_STNSUR_ADDSUB_SHIFT) | nsec;
 	writel(value, ioaddr + PTP_STNSUR);
 
 	/* issue command to initialize the system time value */

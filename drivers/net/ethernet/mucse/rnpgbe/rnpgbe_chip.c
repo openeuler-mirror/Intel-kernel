@@ -36,6 +36,8 @@ static const char rnpgbe_priv_flags_strings[][ETH_GSTRING_LEN] = {
 #define RNPGBE_8023_PRIO BIT(15)
 #define RNPGBE_SRIOV_VLAN_MODE BIT(16)
 #define RNPGBE_LLDP_EN BIT(17)
+#define RNPGBE_VERBOSE_STATISTICS BIT(18)
+#define RNPGBE_JITTER_PROTECT BIT(19)
 	"link_down_on_close",
 //	"mac_loopback",
 	"soft_tx_padding_off",
@@ -55,9 +57,15 @@ static const char rnpgbe_priv_flags_strings[][ETH_GSTRING_LEN] = {
 	"8023_prio",
 	"sriov_vlan_mode",
 	"lldp_en",
+	"show_verbose_stats",
+	/* Must stay last: devices without jitter support omit the final entry. */
+	"link_jitter_protect",
 };
 
-#define RNPGBE_PRIV_FLAGS_STR_LEN ARRAY_SIZE(rnpgbe_priv_flags_strings)
+static unsigned int rnpgbe_priv_flags_count(const struct rnpgbe_hw *hw)
+{
+	return ARRAY_SIZE(rnpgbe_priv_flags_strings) - !hw->jitter_cap;
+}
 
 /* setup queue speed limit to max_rate */
 static void rnpgbe_dma_set_tx_maxrate(struct rnpgbe_dma_info *dma,
@@ -144,14 +152,14 @@ static s32 rnpgbe_eth_set_rar(struct rnpgbe_eth_info *eth,
 	u32 rar_entries = eth->num_rar_entries;
 	u32 rar_low, rar_high = 0;
 	u32 mcstctrl;
+	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 
 	/* Make sure we are using a valid rar index range */
 	if (index >= rar_entries) {
-		rnpgbe_err("RAR index %d is out of range.\n", index);
+		dev_err(HW_TO_DEV(hw),
+			"RAR index %d is out of range.\n", index);
 		return RNP_ERR_INVALID_ARGUMENT;
 	}
-
-	eth_dbg(eth, "    RAR[%d] <= %pM.  vmdq:%d enable:0x%x\n", index, addr);
 
 	/*
 	 * HW expects these in big endian so we reverse the byte
@@ -196,11 +204,13 @@ static s32 rnpgbe_eth_clear_rar(struct rnpgbe_eth_info *eth,
 				u32 index)
 {
 	u32 rar_entries = eth->num_rar_entries;
+	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 	u32 rar_high;
 
 	/* Make sure we are using a valid rar index range */
 	if (index >= rar_entries) {
-		eth_dbg(eth, "RAR index %d is out of range.\n", index);
+		dev_dbg(HW_TO_DEV(hw),
+			"RAR index %d is out of range.\n", index);
 		return RNP_ERR_INVALID_ARGUMENT;
 	}
 
@@ -231,10 +241,11 @@ static s32 rnpgbe_eth_set_vmdq(struct rnpgbe_eth_info *eth,
 			       u32 rar, u32 vmdq)
 {
 	u32 rar_entries = eth->num_rar_entries;
+	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 
 	/* Make sure we are using a valid rar index range */
 	if (rar >= rar_entries) {
-		eth_dbg(eth, "RAR index %d is out of range.\n", rar);
+		dev_dbg(HW_TO_DEV(hw), "RAR index %d is out of range.\n", rar);
 		return RNP_ERR_INVALID_ARGUMENT;
 	}
 
@@ -253,10 +264,11 @@ static s32 rnpgbe_eth_clear_vmdq(struct rnpgbe_eth_info *eth,
 				 u32 rar, u32 vmdq)
 {
 	u32 rar_entries = eth->num_rar_entries;
+	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 
 	/* Make sure we are using a valid rar index range */
 	if (rar >= rar_entries) {
-		eth_dbg(eth, "RAR index %d is out of range.\n", rar);
+		dev_dbg(HW_TO_DEV(hw), "RAR index %d is out of range.\n", rar);
 		return RNP_ERR_INVALID_ARGUMENT;
 	}
 
@@ -268,6 +280,7 @@ static s32 rnpgbe_eth_clear_vmdq(struct rnpgbe_eth_info *eth,
 static s32 rnpgbe_mta_vector(struct rnpgbe_eth_info *eth, u8 *mc_addr)
 {
 	u32 vector = 0;
+	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 
 	switch (eth->mc_filter_type) {
 	case 0: /* use bits [36:47] of the address */
@@ -298,7 +311,8 @@ static s32 rnpgbe_mta_vector(struct rnpgbe_eth_info *eth, u8 *mc_addr)
 		vector = ((mc_addr[0] << 8) | (((u16)mc_addr[1])));
 		break;
 	default: /* Invalid mc_filter_type */
-		hw_dbg(hw, "MC filter type param set incorrectly\n");
+		dev_warn(HW_TO_DEV(hw),
+			 "MC filter type param set incorrectly\n");
 		break;
 	}
 
@@ -329,9 +343,10 @@ static void rnpgbe_set_mta(struct rnpgbe_hw *hw, u8 *mc_addr)
 	 */
 	vector_reg = (vector >> 5) & 0x7F;
 	vector_bit = vector & 0x1F;
-	hw_dbg(hw, "\t\t%pM: MTA-BIT:%4d, MTA_REG[%d][%d] <= 1\n", mc_addr,
-	       vector, vector_reg, vector_bit);
-	eth->mta_shadow[vector_reg] |= (1 << vector_bit);
+	dev_dbg(HW_TO_DEV(hw),
+		"\t\t%pM: MTA-BIT:%4d, MTA_REG[%d][%d] <= 1\n",
+		mc_addr, vector, vector_reg, vector_bit);
+	eth->mta_shadow[vector_reg] |= (1U << vector_bit);
 }
 
 static void rnpgbe_set_vf_mta(struct rnpgbe_hw *hw, u16 vector)
@@ -345,9 +360,10 @@ static void rnpgbe_set_vf_mta(struct rnpgbe_hw *hw, u16 vector)
 
 	vector_reg = (vector >> 5) & 0x7F;
 	vector_bit = vector & 0x1F;
-	hw_dbg(hw, "\t\t vf M: MTA-BIT:%4d, MTA_REG[%d][%d] <= 1\n", vector,
-	       vector_reg, vector_bit);
-	eth->mta_shadow[vector_reg] |= (1 << vector_bit);
+	dev_dbg(HW_TO_DEV(hw),
+		"\t\t vf M: MTA-BIT:%4d, MTA_REG[%d][%d] <= 1\n",
+		vector, vector_reg, vector_bit);
+	eth->mta_shadow[vector_reg] |= (1U << vector_bit);
 }
 
 static u8 *rnpgbe_addr_list_itr(struct rnpgbe_hw __maybe_unused *hw,
@@ -401,17 +417,17 @@ static s32 rnpgbe_eth_update_mc_addr_list(struct rnpgbe_eth_info *eth,
 	hw->addr_ctrl.mta_in_use = 0;
 
 	/* Clear mta_shadow */
-	eth_dbg(eth, " Clearing MTA(multicast table)\n");
+	netdev_dbg(netdev, " Clearing MTA(multicast table)\n");
 	memset(&eth->mta_shadow, 0, sizeof(eth->mta_shadow));
 
 	/* Update mta shadow */
-	eth_dbg(eth, " Updating MTA..\n");
+	netdev_dbg(netdev, " Updating MTA..\n");
 	addr_count = netdev_mc_count(netdev);
 
 	ha = list_first_entry(&netdev->mc.list, struct netdev_hw_addr, list);
 	addr_list = ha->addr;
 	for (i = 0; i < addr_count; i++) {
-		eth_dbg(eth, " Adding the multicast addresses:\n");
+		netdev_dbg(netdev, " Adding the multicast addresses:\n");
 		rnpgbe_set_mta(hw, rnpgbe_addr_list_itr(hw, &addr_list));
 	}
 
@@ -451,8 +467,9 @@ static s32 rnpgbe_eth_update_mc_addr_list(struct rnpgbe_eth_info *eth,
 				 eth->mc_filter_type);
 	}
 
-	eth_dbg(eth, " update MTA Done. mta_in_use:%d\n",
-		hw->addr_ctrl.mta_in_use);
+	netdev_dbg(netdev,
+		   " update MTA Done. mta_in_use:%d\n",
+		   hw->addr_ctrl.mta_in_use);
 	return hw->addr_ctrl.mta_in_use;
 }
 
@@ -541,7 +558,10 @@ static void rnpgbe_eth_update_rss_table(struct rnpgbe_eth_info *eth)
 	struct rnpgbe_hw *hw = (struct rnpgbe_hw *)eth->back;
 	u32 reta_entries = hw->rss_indir_tbl_num;
 	u32 tc_entries = hw->rss_tc_tbl_num;
+	struct rnpgbe_adapter *adapter;
 	int i;
+
+	adapter = (struct rnpgbe_adapter *)hw->back;
 
 	for (i = 0; i < tc_entries; i++)
 		eth_wr32(eth, RNPGBE_ETH_TC_IPH_OFFSET_TABLE(i),
@@ -551,10 +571,9 @@ static void rnpgbe_eth_update_rss_table(struct rnpgbe_eth_info *eth)
 		eth_wr32(eth, RNPGBE_ETH_RSS_INDIR_TBL(i),
 			 hw->rss_indir_tbl[i]);
 
-	/* if we update rss table,
-	 * we should update default ring same with rss[0]
-	 */
-	eth_wr32(eth, RNPGBE_ETH_DEFAULT_RX_RING, hw->rss_indir_tbl[0]);
+	/* In SR-IOV mode, DEFAULT_RX_RING is set from the PF ring. */
+	if (!(adapter->flags & RNP_FLAG_SRIOV_ENABLED))
+		eth_wr32(eth, RNPGBE_ETH_DEFAULT_RX_RING, hw->rss_indir_tbl[0]);
 }
 
 /**
@@ -580,7 +599,7 @@ static s32 rnpgbe_eth_set_vfta(struct rnpgbe_eth_info *eth, u32 vlan,
 
 	regindex = (vlan >> 5) & 0x7F;
 	bitindex = vlan & 0x1F;
-	targetbit = (1 << bitindex);
+	targetbit = (1U << bitindex);
 	vfta = eth_rd32(eth, RNPGBE_VFTA(regindex));
 
 	if (vlan_on) {
@@ -672,11 +691,11 @@ static void rnpgbe_eth_set_layer2(struct rnpgbe_eth_info *eth,
 	hw_id = rnpgbe_layer2_pritologic(pri_id);
 	/* enable layer2 */
 	eth_wr32(eth, RNPGBE_ETH_LAYER2_ETQF(hw_id),
-		 (0x1 << 31) | (ntohs(input->layer2_formate.proto)));
+		 (0x1U << 31) | (ntohs(input->layer2_formate.proto)));
 
 	/* setup action */
 	if (queue == RNP_FDIR_DROP_QUEUE) {
-		eth_wr32(eth, RNPGBE_ETH_LAYER2_ETQS(hw_id), (0x1 << 31));
+		eth_wr32(eth, RNPGBE_ETH_LAYER2_ETQS(hw_id), (0x1U << 31));
 	} else {
 		/* setup ring_number */
 		if (prio_flag)
@@ -772,11 +791,11 @@ static void rnpgbe_eth_set_tuple5(struct rnpgbe_eth_info *eth,
 	/* setup ftqf */
 	/* always set 0x3 */
 	eth_wr32(eth, RNPGBE_ETH_TUPLE5_FTQF(hw_id),
-		 (1 << 31) | (mask_temp << 25) | (l4_proto_type << 16) | 0x3);
+		 (1U << 31) | (mask_temp << 25) | (l4_proto_type << 16) | 0x3);
 
 	/* setup action */
 	if (queue == RNP_FDIR_DROP_QUEUE) {
-		eth_wr32(eth, RNPGBE_ETH_TUPLE5_POLICY(hw_id), (0x1 << 31));
+		eth_wr32(eth, RNPGBE_ETH_TUPLE5_POLICY(hw_id), (0x1U << 31));
 	} else {
 		/* setup ring_number */
 		if (prio_flag)
@@ -812,9 +831,9 @@ static void rnpgbe_eth_set_tcp_sync(struct rnpgbe_eth_info *eth,
 		eth_wr32(eth, RNPGBE_ETH_SYNQF, (0x1 << 30) | (queue << 20));
 		if (prio)
 			eth_wr32(eth, RNPGBE_ETH_SYNQF_PRIORITY,
-				 (0x1 << 31) | 0x1);
+				 (0x1U << 31) | 0x1);
 		else
-			eth_wr32(eth, RNPGBE_ETH_SYNQF_PRIORITY, (0x1 << 31));
+			eth_wr32(eth, RNPGBE_ETH_SYNQF_PRIORITY, (0x1U << 31));
 	} else {
 		eth_wr32(eth, RNPGBE_ETH_SYNQF, 0);
 		eth_wr32(eth, RNPGBE_ETH_SYNQF_PRIORITY, 0);
@@ -848,9 +867,9 @@ static void rnpgbe_eth_set_vlan_strip(struct rnpgbe_eth_info *eth,
 	u32 offset = queue % 32;
 
 	if (enable)
-		data |= (1 << offset);
+		data |= (1U << offset);
 	else
-		data &= ~(1 << offset);
+		data &= ~(1U << offset);
 
 	eth_wr32(eth, reg, data);
 }
@@ -914,8 +933,8 @@ static s32 rnpgbe_eth_set_fc_mode(struct rnpgbe_eth_info *eth)
 		    hw->fc.high_water[i]) {
 			if (!hw->fc.low_water[i] ||
 			    hw->fc.low_water[i] >= hw->fc.high_water[i]) {
-				hw_dbg(hw,
-				       "Invalid water mark configuration\n");
+				dev_dbg(HW_TO_DEV(hw),
+					"Invalid water mark configuration\n");
 				ret_val = RNP_ERR_INVALID_LINK_SETTINGS;
 				goto out;
 			}
@@ -1020,7 +1039,11 @@ static s32 rnpgbe_reset_hw_ops(struct rnpgbe_hw *hw)
 
 	/* Call adapter stop to disable tx/rx and clear interrupts */
 	dma_wr32(dma, RNP_DMA_AXI_EN, 0);
-	rnpgbe_mbx_fw_reset_phy(hw);
+#ifdef RNP_NCSI_NEED_RESET
+	ncsi_need_reset = 1;
+#endif
+	if (!hw->ncsi_en || ncsi_need_reset)
+		rnpgbe_mbx_fw_reset_phy(hw);
 	/* tcam not reset */
 	eth->ops.clr_all_tuple5_remapping(eth);
 	/* Store the permanent mac address */
@@ -1061,7 +1084,7 @@ static s32 rnpgbe_start_hw_ops(struct rnpgbe_hw *hw)
 	dma_wr32(dma, RNP_DMA_AXI_EN, (RX_AXI_RW_EN | TX_AXI_RW_EN));
 
 	{
-		int value = dma_rd32(dma, RNP_DMA_DUMY);
+		u32 value = dma_rd32(dma, RNP_DMA_DUMY);
 
 		value |= RC_CONTROL_HW;
 		dma_wr32(dma, RNP_DMA_DUMY, value);
@@ -1166,7 +1189,7 @@ static int rnpgbe_set_veb_vlan_mask_hw_ops(struct rnpgbe_hw *hw, u16 vid,
 		} else {
 			entry->mask &= (~(1 << vf));
 			/* if mask is zero free this */
-			if (!entry) {
+			if (!entry->mask) {
 				entry->vid = -1;
 				entry->free = true;
 			}
@@ -1286,8 +1309,10 @@ static int rnpgbe_write_uc_addr_list(struct rnpgbe_hw *hw,
 	if (!netdev_uc_empty(netdev)) {
 		struct netdev_hw_addr *ha;
 
-		hw_dbg(hw, "%s: rar_entries:%d, uc_count:%d\n", __func__,
-		       hw->num_rar_entries, netdev_uc_count(netdev));
+		dev_dbg(HW_TO_DEV(hw),
+			"%s: rar_entries:%d, uc_count:%d\n",
+			__func__, hw->num_rar_entries,
+			netdev_uc_count(netdev));
 
 		/* return error if we do not support writing to RAR table */
 		if (!eth->ops.set_rar)
@@ -1315,7 +1340,8 @@ static int rnpgbe_write_uc_addr_list(struct rnpgbe_hw *hw,
 	}
 
 	/* write the addresses in reverse order to avoid write combining */
-	hw_dbg(hw, "%s: Clearing RAR[1 - %d]\n", __func__, rar_entries);
+	dev_dbg(HW_TO_DEV(hw),
+		"%s: Clearing RAR[1 - %d]\n", __func__, rar_entries);
 	for (; rar_entries > 0; rar_entries--)
 		eth->ops.clear_rar(eth, rar_entries);
 
@@ -1477,7 +1503,7 @@ static void rnpgbe_set_sriov_vf_mc_hw_ops(struct rnpgbe_hw *hw,
 	vector_reg = (mc_addr >> 5) & 0x7F;
 	vector_bit = mc_addr & 0x1F;
 	mta_reg = eth_rd32(eth, RNPGBE_ETH_MUTICAST_HASH_TABLE(vector_reg));
-	mta_reg |= (1 << vector_bit);
+	mta_reg |= (1U << vector_bit);
 	eth_wr32(eth, RNPGBE_ETH_MUTICAST_HASH_TABLE(vector_reg), mta_reg);
 }
 
@@ -1599,7 +1625,7 @@ static void rnpgbe_update_hw_info_hw_ops(struct rnpgbe_hw *hw)
 			FIFO_ALL - ((hw->max_length_current + 15) >> 4);
 		/* rnpgbe only use one */
 		hw->fc.high_water[0] = water_high;
-		hw->fc.low_water[0] = water_high;
+		hw->fc.low_water[0] = 256;
 
 		dma_wr32(dma, RNPGBE_DMA_RBUF_FIFO,
 			 ((hw->max_length_current + 15) >> 4) + 5);
@@ -1678,8 +1704,9 @@ static s32 rnpgbe_init_rx_addrs_hw_ops(struct rnpgbe_hw *hw)
 	u32 i;
 	u32 v;
 
-	hw_dbg(hw, "init_rx_addrs:rar_entries:%d, mac.addr:%pM\n", rar_entries,
-	       hw->mac.addr);
+	dev_dbg(HW_TO_DEV(hw),
+		"init_rx_addrs:rar_entries:%d, mac.addr:%pM\n",
+		rar_entries, hw->mac.addr);
 	/*
 	 * If the current mac address is valid, assume it is a software override
 	 * to the permanent address.
@@ -1688,11 +1715,14 @@ static s32 rnpgbe_init_rx_addrs_hw_ops(struct rnpgbe_hw *hw)
 	if (!is_valid_ether_addr(hw->mac.addr)) {
 		/* Get the MAC address from the RAR0 for later reference */
 		memcpy(hw->mac.addr, hw->mac.perm_addr, ETH_ALEN);
-		hw_dbg(hw, " Keeping Current RAR0 Addr =%pM\n", hw->mac.addr);
+		dev_dbg(HW_TO_DEV(hw),
+			"Keeping Current RAR0 Addr =%pM\n", hw->mac.addr);
 	} else {
 		/* Setup the receive address. */
-		hw_dbg(hw, "Overriding MAC Address in RAR[0]\n");
-		hw_dbg(hw, " New MAC Addr =%pM\n", hw->mac.addr);
+		dev_dbg(HW_TO_DEV(hw),
+			"Overriding MAC Address in RAR[0]\n");
+		dev_dbg(HW_TO_DEV(hw),
+			"New MAC Addr =%pM\n", hw->mac.addr);
 
 		eth->ops.set_rar(eth, 0, hw->mac.addr, true);
 		/*  clear VMDq pool/queue selection for RAR 0 */
@@ -1702,7 +1732,7 @@ static s32 rnpgbe_init_rx_addrs_hw_ops(struct rnpgbe_hw *hw)
 	hw->addr_ctrl.rar_used_count = 1;
 
 	/* Zero out the other receive addresses. */
-	hw_dbg(hw, "Clearing RAR[1-%d]\n", rar_entries - 1);
+	dev_dbg(HW_TO_DEV(hw), "Clearing RAR[1-%d]\n", rar_entries - 1);
 	if (!hw->ncsi_en) {
 		for (i = 1; i < rar_entries; i++)
 			eth->ops.clear_rar(eth, i);
@@ -1715,7 +1745,7 @@ static s32 rnpgbe_init_rx_addrs_hw_ops(struct rnpgbe_hw *hw)
 	v |= eth->mc_filter_type;
 	eth_wr32(eth, RNPGBE_ETH_DMAC_MCSTCTRL, v);
 
-	hw_dbg(hw, " Clearing MTA\n");
+	dev_dbg(HW_TO_DEV(hw), "Clearing MTA\n");
 	if (!hw->ncsi_en)
 		eth->ops.clr_mc_addr(eth);
 
@@ -2160,15 +2190,15 @@ static void rnpgbe_dump_tx_regs(struct rnpgbe_hw *hw)
 		value = eth_rd32(eth, tx_debug_reg_eth[i].offset);
 		dev_info(dev, "\t%s \t:0x%08x(%4u)",
 			 tx_debug_reg_eth[i].name,
-			 value, value);
+			 tx_debug_reg_eth[i].offset + RNPGBE_ETH_BASE, value);
 	}
 
 	/* mac */
 	for (i = 0; i < sizeof(tx_debug_reg_mac) / sizeof(struct rnpgbe_debug_reg); i++) {
 		value = mac_rd32(mac, tx_debug_reg_mac[i].offset);
-		dev_info(dev, "\t%s \t:0x%08x(%4u)",
+		dev_info(dev, "\t%s \t:0x%08x(0x%08x)",
 			 tx_debug_reg_mac[i].name,
-			 value, value);
+			 tx_debug_reg_mac[i].offset + RNPGBE_ETH_BASE, value);
 	}
 }
 
@@ -2302,9 +2332,10 @@ static void rnpgbe_dump_rx_regs(struct rnpgbe_hw *hw)
 	dev_info(dev, "\trx trans module:\n");
 	for (i = 0; i < sizeof(rx_debug_reg_trans) / sizeof(struct rnpgbe_debug_reg); i++) {
 		value = eth_rd32(eth, rx_debug_reg_trans[i].offset);
-		dev_info(dev, "\t%s \t:0x%08x(%4u)",
+		dev_info(dev,
+			 "\t%s \t:0x%08x(%4u)",
 			 rx_debug_reg_trans[i].name,
-			 value, value);
+			 rx_debug_reg_trans[i].offset + RNPGBE_ETH_BASE, value);
 	}
 
 	/* emac gater */
@@ -2313,7 +2344,7 @@ static void rnpgbe_dump_rx_regs(struct rnpgbe_hw *hw)
 		value = eth_rd32(eth, rx_debug_reg_gather[i].offset);
 		dev_info(dev, "\t%s \t:0x%08x(%4u)",
 			 rx_debug_reg_gather[i].name,
-			 value, value);
+			 rx_debug_reg_gather[i].offset + RNPGBE_ETH_BASE, value);
 	}
 
 	/* pip parse */
@@ -2322,7 +2353,7 @@ static void rnpgbe_dump_rx_regs(struct rnpgbe_hw *hw)
 		value = eth_rd32(eth, rx_debug_reg_pip_parse[i].offset);
 		dev_info(dev, "\t%s \t:0x%08x(%4u)",
 			 rx_debug_reg_pip_parse[i].name,
-			 value, value);
+			 rx_debug_reg_pip_parse[i].offset + RNPGBE_ETH_BASE, value);
 	}
 	/* pip decap */
 	dev_info(dev, "\tpip decap module:\n");
@@ -2330,7 +2361,7 @@ static void rnpgbe_dump_rx_regs(struct rnpgbe_hw *hw)
 		value = eth_rd32(eth, rx_debug_reg_pip_decap[i].offset);
 		dev_info(dev, "\t%s \t:0x%08x(%4u)",
 			 rx_debug_reg_pip_decap[i].name,
-			 value, value);
+			 rx_debug_reg_pip_decap[i].offset + RNPGBE_ETH_BASE, value);
 	}
 
 	dev_info(dev, "\tdebug reg:\n");
@@ -2341,7 +2372,7 @@ static void rnpgbe_dump_rx_regs(struct rnpgbe_hw *hw)
 		/* for each bits */
 		for (j = 0; j < 32; j++) {
 			/* only check flags set value */
-			if ((value & regs_debug[i].flags) & (1 << j))
+			if ((value & regs_debug[i].flags) & (1U << j))
 				dev_info(dev, "\t%s detected\n", regs_debug[i].name[j]);
 		}
 	}
@@ -2426,7 +2457,12 @@ static void rnpgbe_driver_status_hw_ops(struct rnpgbe_hw *hw,
 		break;
 	case rnpgbe_driver_force_control_phy:
 		rnpgbe_mbx_ifforce_control_mac(hw, enable);
-
+		break;
+	case rnpgbe_driver_virtuart:
+		rnpgbe_mbx_ifuart(hw, enable);
+		break;
+	case rnpgbe_driver_jitter_control_phy:
+		rnpgbe_mbx_ifjitter_control_phy(hw, enable);
 		break;
 	}
 }
@@ -2460,9 +2496,10 @@ static void rnpgbe_update_hw_status_hw_ops(struct rnpgbe_hw *hw,
 	u64 rx_over_errors = 0;
 	int i;
 
-	net_stats->rx_length_errors = eth_rd32(eth, RNPGBE_RXTRANS_LEN_ERR_NUM) +
-				eth_rd32(eth, RNPGBE_RXTRANS_SLEN_ERR_NUM) +
-				eth_rd32(eth, RNPGBE_RXTRANS_GLEN_ERR_NUM);
+	//net_stats->rx_length_errors = eth_rd32(eth, RNPGBE_RXTRANS_LEN_ERR_NUM) +
+	//			eth_rd32(eth, RNPGBE_RXTRANS_SLEN_ERR_NUM) +
+	//			eth_rd32(eth, RNPGBE_RXTRANS_GLEN_ERR_NUM);
+	net_stats->rx_length_errors = 0;
 	net_stats->rx_crc_errors = eth_rd32(eth, RNPGBE_RXTRANS_FCS_ERR_NUM);
 	net_stats->rx_frame_errors = eth_rd32(eth, RNPGBE_RXTRANS_LCS_ERR_NUM);
 	net_stats->rx_fifo_errors = eth_rd32(eth, RNPGBE_RXTRANS_DROP);
@@ -2470,21 +2507,21 @@ static void rnpgbe_update_hw_status_hw_ops(struct rnpgbe_hw *hw,
 				eth_rd32(eth, RNPGBE_RXTRANS_CUT_ERR_PKTS) +
 				eth_rd32(eth, RNPGBE_RXTRANS_EXCEPT_NUM);
 	net_stats->collisions = eth_rd32(eth, RNPGBE_RX_MAC_LCS_ERR_NUM);
-	hw_stats->invalid_droped_packets =
+	hw_stats->invalid_packets =
 		eth_rd32(eth, RNPGBE_RX_DROP_PKT_NUM);
-	hw_stats->rx_capabity_lost = eth_rd32(eth, RNPGBE_RXTRANS_DROP) +
+	hw_stats->rx_capability_lost_count = eth_rd32(eth, RNPGBE_RXTRANS_DROP) +
 				     eth_rd32(eth, RNPGBE_RXTRANS_CUT_ERR_PKTS);
-	hw_stats->filter_dropped_packets =
+	hw_stats->filter_notmatch_packets =
 		eth_rd32(eth, RNPGBE_DECAP_PKT_DROP1_NUM);
-	hw_stats->host_l2_match_drop =
+	hw_stats->host_l2_notmatch_count =
 		eth_rd32(eth, RNPGBE_ETH_HOST_L2_DROP_PKTS);
-	hw_stats->redir_input_match_drop =
+	hw_stats->redir_input_notmatch_count =
 		eth_rd32(eth, RNPGBE_ETH_REDIR_INPUT_MATCH_DROP_PKTS);
-	hw_stats->redir_etype_match_drop =
+	hw_stats->redir_etype_notmatch_count =
 		eth_rd32(eth, RNPGBE_ETH_ETYPE_DROP_PKTS);
-	hw_stats->redir_tcp_syn_match_drop =
+	hw_stats->redir_tcp_syn_notmatch_count =
 		eth_rd32(eth, RNPGBE_ETH_TCP_SYN_DROP_PKTS);
-	hw_stats->redir_tuple5_match_drop =
+	hw_stats->redir_tuple5_notmatch_count =
 		eth_rd32(eth, RNPGBE_ETH_REDIR_TUPLE5_DROP_PKTS);
 	hw_stats->tx_multicast = eth_rd32(eth, RNPGBE_TX_MULTI_NUM);
 	hw_stats->tx_broadcast = eth_rd32(eth, RNPGBE_TX_BROADCAST_NUM);
@@ -2530,59 +2567,68 @@ static void rnpgbe_update_hw_status_hw_ops(struct rnpgbe_hw *hw,
 }
 
 static const struct rnpgbe_stats rnpgbe_gstrings_net_stats[] = {
-	RNP_NETDEV_STAT(rx_packets),
-	RNP_NETDEV_STAT(tx_packets),
-	RNP_NETDEV_STAT(rx_bytes),
-	RNP_NETDEV_STAT(tx_bytes),
-	RNP_NETDEV_STAT(rx_errors),
-	RNP_NETDEV_STAT(tx_errors),
-	RNP_NETDEV_STAT(rx_dropped),
-	RNP_NETDEV_STAT(tx_dropped),
-	RNP_NETDEV_STAT(multicast),
-	RNP_NETDEV_STAT(collisions),
-	RNP_NETDEV_STAT(rx_over_errors),
-	RNP_NETDEV_STAT(rx_crc_errors),
-	RNP_NETDEV_STAT(rx_frame_errors),
-	RNP_NETDEV_STAT(rx_fifo_errors),
-	RNP_NETDEV_STAT(rx_missed_errors),
-	RNP_NETDEV_STAT(tx_aborted_errors),
-	RNP_NETDEV_STAT(tx_carrier_errors),
-	RNP_NETDEV_STAT(tx_fifo_errors),
-	RNP_NETDEV_STAT(tx_heartbeat_errors),
+	RNPGBE_NETDEV_STAT(rx_packets),
+	RNPGBE_NETDEV_STAT(tx_packets),
+	RNPGBE_NETDEV_STAT(rx_bytes),
+	RNPGBE_NETDEV_STAT(tx_bytes),
+	RNPGBE_NETDEV_STAT(rx_errors),
+	RNPGBE_NETDEV_STAT(tx_errors),
+	RNPGBE_NETDEV_STAT(rx_dropped),
+	RNPGBE_NETDEV_STAT(tx_dropped),
+	RNPGBE_NETDEV_STAT(multicast),
+	RNPGBE_NETDEV_STAT(collisions),
+	RNPGBE_NETDEV_STAT(rx_over_errors),
+	RNPGBE_NETDEV_STAT(rx_crc_errors),
+	RNPGBE_NETDEV_STAT(rx_frame_errors),
+	RNPGBE_NETDEV_STAT(rx_fifo_errors),
+	RNPGBE_NETDEV_STAT(rx_missed_errors),
+	RNPGBE_NETDEV_STAT(tx_aborted_errors),
+	RNPGBE_NETDEV_STAT(tx_carrier_errors),
+	RNPGBE_NETDEV_STAT(tx_fifo_errors),
+	RNPGBE_NETDEV_STAT(tx_heartbeat_errors),
 };
 
 #define RNPGBE_GLOBAL_STATS_LEN ARRAY_SIZE(rnpgbe_gstrings_net_stats)
 
-static struct rnpgbe_stats rnpgbe_hwstrings_stats[] = {
-	RNP_HW_STAT("vlan_add_cnt", hw_stats.vlan_add_cnt),
-	RNP_HW_STAT("vlan_strip_cnt", hw_stats.vlan_strip_cnt),
-	RNP_HW_STAT("invalid_droped_packets", hw_stats.invalid_droped_packets),
-	RNP_HW_STAT("rx_capabity_drop", hw_stats.rx_capabity_lost),
-	RNP_HW_STAT("filter_dropped_packets", hw_stats.filter_dropped_packets),
-	RNP_HW_STAT("host_l2_match_drop", hw_stats.host_l2_match_drop),
-	RNP_HW_STAT("redir_input_match_drop", hw_stats.redir_input_match_drop),
-	RNP_HW_STAT("redir_etype_match_drop", hw_stats.redir_etype_match_drop),
-	RNP_HW_STAT("redir_tcp_syn_match_drop",
-		    hw_stats.redir_tcp_syn_match_drop),
-	RNP_HW_STAT("redir_tuple5_match_drop",
-		    hw_stats.redir_tuple5_match_drop),
-	RNP_HW_STAT("tx_multicast", hw_stats.tx_multicast),
-	RNP_HW_STAT("tx_broadcast", hw_stats.tx_broadcast),
-	RNP_HW_STAT("rx_csum_offload_errors", hw_csum_rx_error),
-	RNP_HW_STAT("rx_csum_offload_good", hw_csum_rx_good),
-	RNP_HW_STAT("rx_broadcast_count", hw_stats.mac_rx_broadcast),
-	RNP_HW_STAT("rx_multicast_count", hw_stats.mac_rx_multicast),
-	RNP_HW_STAT("ultra_short_packets", hw_stats.ultra_short_cnt),
-	RNP_HW_STAT("jumbo_packets", hw_stats.jumbo_cnt),
-	RNP_HW_STAT("mac_rx_pause_count", hw_stats.rx_pause),
-	RNP_HW_STAT("mac_tx_pause_count", hw_stats.tx_pause),
+static struct rnpgbe_stats rnpgbe_hwstrings_common_stats[] = {
+	RNPGBE_HW_STAT("vlan_add_cnt", hw_stats.vlan_add_cnt),
+	RNPGBE_HW_STAT("vlan_strip_cnt", hw_stats.vlan_strip_cnt),
+	RNPGBE_HW_STAT("tx_multicast", hw_stats.tx_multicast),
+	RNPGBE_HW_STAT("tx_broadcast", hw_stats.tx_broadcast),
+	RNPGBE_HW_STAT("rx_csum_offload_errors", hw_csum_rx_error),
+	RNPGBE_HW_STAT("rx_csum_offload_good", hw_csum_rx_good),
+	RNPGBE_HW_STAT("rx_broadcast_count", hw_stats.mac_rx_broadcast),
+	RNPGBE_HW_STAT("rx_multicast_count", hw_stats.mac_rx_multicast),
+	RNPGBE_HW_STAT("ultra_short_packets", hw_stats.ultra_short_cnt),
+	RNPGBE_HW_STAT("jumbo_packets", hw_stats.jumbo_cnt),
+	RNPGBE_HW_STAT("mac_rx_pause_count", hw_stats.rx_pause),
+	RNPGBE_HW_STAT("mac_tx_pause_count", hw_stats.tx_pause),
 };
 
-#define RNPGBE_HWSTRINGS_STATS_LEN ARRAY_SIZE(rnpgbe_hwstrings_stats)
+#define RNPGBE_HWSTRINGS_COMMON_STATS_LEN ARRAY_SIZE(rnpgbe_hwstrings_common_stats)
+
+static struct rnpgbe_stats rnpgbe_hwstrings_verbose_stats[] = {
+	RNPGBE_HW_STAT("invalid_packets", hw_stats.invalid_packets),
+	RNPGBE_HW_STAT("rx_capability_lost_count", hw_stats.rx_capability_lost_count),
+	RNPGBE_HW_STAT("filter_notmatch_packets", hw_stats.filter_notmatch_packets),
+	RNPGBE_HW_STAT("host_l2_notmatch_count", hw_stats.host_l2_notmatch_count),
+	RNPGBE_HW_STAT("redir_input_notmatch_count", hw_stats.redir_input_notmatch_count),
+	RNPGBE_HW_STAT("redir_etype_notmatch_count", hw_stats.redir_etype_notmatch_count),
+	RNPGBE_HW_STAT("redir_tcp_syn_notmatch_count",
+		       hw_stats.redir_tcp_syn_notmatch_count),
+	RNPGBE_HW_STAT("redir_tuple5_notmatch_count",
+		       hw_stats.redir_tuple5_notmatch_count),
+};
+
+#define RNPGBE_HWSTRINGS_VERBOSE_STATS_LEN ARRAY_SIZE(rnpgbe_hwstrings_verbose_stats)
+#define RNPGBE_PER_QUEUE_BASE_STATS_NUM 4
+#define RNPGBE_BASIC_STATS_LEN \
+	(RNPGBE_GLOBAL_STATS_LEN + RNPGBE_HWSTRINGS_COMMON_STATS_LEN + \
+	 RNP_NUM_TX_QUEUES * RNPGBE_PER_QUEUE_BASE_STATS_NUM)
 
 #define RNPGBE_STATS_LEN                                                       \
-	(RNPGBE_GLOBAL_STATS_LEN + RNPGBE_HWSTRINGS_STATS_LEN +                \
-	 RNP_QUEUE_STATS_LEN)
+	(RNPGBE_GLOBAL_STATS_LEN + RNPGBE_HWSTRINGS_COMMON_STATS_LEN +                \
+	 RNPGBE_HWSTRINGS_VERBOSE_STATS_LEN + RNP_QUEUE_STATS_LEN)
 
 static const char rnpgbe_gstrings_test[][ETH_GSTRING_LEN] = {
 	"Register test  (offline)", "Eeprom test    (offline)",
@@ -2661,7 +2707,11 @@ static int rnpgbe_get_link_ksettings(struct net_device *netdev,
 		else
 			cmd->base.eth_tp_mdix = ETH_TP_MDI_INVALID;
 
+		//if (hw->fake_autoneg)
+		//	cmd->base.eth_tp_mdix = ETH_TP_MDI_INVALID;
 		cmd->base.eth_tp_mdix_ctrl = hw->tp_mdix_ctrl;
+		//if (hw->fake_autoneg)
+		//	cmd->base.eth_tp_mdix_ctrl = ETH_TP_MDI_INVALID;
 	} else {
 		if (supported_link & RNP_LINK_SPEED_1GB_FULL) {
 			ethtool_link_ksettings_add_link_mode(cmd, supported,
@@ -2857,7 +2907,7 @@ static void rnpgbe_get_drvinfo(struct net_device *netdev,
 	drvinfo->n_stats = RNPGBE_STATS_LEN;
 	drvinfo->testinfo_len = RNPGBE_TEST_LEN;
 	drvinfo->regdump_len = rnpgbe_get_regs_len(netdev);
-	drvinfo->n_priv_flags = RNPGBE_PRIV_FLAGS_STR_LEN;
+	drvinfo->n_priv_flags = rnpgbe_priv_flags_count(hw);
 }
 
 static int rnpgbe_get_eeprom_len(struct net_device *netdev)
@@ -2980,7 +3030,8 @@ static void rnpgbe_get_strings(struct net_device *netdev, u32 stringset,
 			       u8 *data)
 {
 	char *p = (char *)data;
-	int i;
+	unsigned int i;
+	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 
 	switch (stringset) {
 	/* maybe we don't support test? */
@@ -2996,133 +3047,153 @@ static void rnpgbe_get_strings(struct net_device *netdev, u32 stringset,
 			       ETH_GSTRING_LEN);
 			p += ETH_GSTRING_LEN;
 		}
-		for (i = 0; i < RNPGBE_HWSTRINGS_STATS_LEN; i++) {
-			memcpy(p, rnpgbe_hwstrings_stats[i].stat_string,
+		for (i = 0; i < RNPGBE_HWSTRINGS_COMMON_STATS_LEN; i++) {
+			memcpy(p, rnpgbe_hwstrings_common_stats[i].stat_string,
 			       ETH_GSTRING_LEN);
 			p += ETH_GSTRING_LEN;
 		}
-		for (i = 0; i < RNP_NUM_TX_QUEUES; i++) {
-			/* ====  tx ======== */
-			sprintf(p, "---\n     queue%u_tx_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_bytes", i);
-			p += ETH_GSTRING_LEN;
+		if (adapter->priv_flags & RNP_PRIV_FLAG_VERBOSE_STATISTICS) {
+			for (i = 0; i < RNPGBE_HWSTRINGS_VERBOSE_STATS_LEN; i++) {
+				memcpy(p, rnpgbe_hwstrings_verbose_stats[i].stat_string,
+				       ETH_GSTRING_LEN);
+				p += ETH_GSTRING_LEN;
+			}
+			for (i = 0; i < RNP_NUM_TX_QUEUES; i++) {
+				/* ====  tx ======== */
+				sprintf(p, "---\n     queue%u_tx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_bytes", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_tx_restart", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_busy", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_done_old", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_clean_desc", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_poll_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_irq_more", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_restart", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_busy", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_done_old", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_clean_desc", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_poll_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_irq_more", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_tx_hw_head", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_hw_tail", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_sw_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_sw_next_to_use", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_send_bytes", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_send_bytes_to_hw", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_hw_head", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_hw_tail", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_sw_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_sw_next_to_use", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_send_bytes", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_send_bytes_to_hw", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_todo_update", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_send_done_bytes", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_added_vlan_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_irq_miss", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_todo_update", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_send_done_bytes", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_added_vlan_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_irq_miss", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_tx_equal_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_clean_times", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_tx_clean_count", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_equal_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_clean_times", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_clean_count", i);
+				p += ETH_GSTRING_LEN;
 
-			/* ====  rx ======== */
-			sprintf(p, "queue%u_rx_packets", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_bytes", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_driver_drop_packets", i);
-			p += ETH_GSTRING_LEN;
+				/* ====  rx ======== */
+				sprintf(p, "queue%u_rx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_bytes", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_driver_drop_packets", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_rsc", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_rsc_flush", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_non_eop_descs", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_page_failed", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_buff_failed", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_alloc_page", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_csum_offload_errs", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_csum_offload_good", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_poll_again_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_rm_vlan_packets", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rsc", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rsc_flush", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_non_eop_descs", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_page_failed", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_buff_failed", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_alloc_page", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_csum_offload_errs", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_csum_offload_good", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_poll_again_count", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_rm_vlan_packets", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_hw_head", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_hw_tail", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_sw_next_to_use", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_sw_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_hw_head", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_hw_tail", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_sw_next_to_use", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_sw_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_next_to_clean", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_irq_miss", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_equal_count", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_next_to_clean", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_irq_miss", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_equal_count", i);
+				p += ETH_GSTRING_LEN;
 
-			sprintf(p, "queue%u_rx_clean_times", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_clean_count", i);
-			p += ETH_GSTRING_LEN;
-			sprintf(p, "queue%u_rx_resync", i);
-			p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_clean_times", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_clean_count", i);
+				p += ETH_GSTRING_LEN;
+			}
+		} else {
+			for (i = 0; i < RNP_NUM_TX_QUEUES; i++) {
+				sprintf(p, "queue%u_tx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_tx_bytes", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_packets", i);
+				p += ETH_GSTRING_LEN;
+				sprintf(p, "queue%u_rx_bytes", i);
+				p += ETH_GSTRING_LEN;
+			}
 		}
 
 		break;
 	case ETH_SS_PRIV_FLAGS:
 		memcpy(data, rnpgbe_priv_flags_strings,
-		       RNPGBE_PRIV_FLAGS_STR_LEN * ETH_GSTRING_LEN);
+		       rnpgbe_priv_flags_count(&adapter->hw) * ETH_GSTRING_LEN);
 		break;
 	}
 }
 
 static int rnpgbe_get_sset_count(struct net_device *netdev, int sset)
 {
+	struct rnpgbe_adapter *adapter =
+		(struct rnpgbe_adapter *)netdev_priv(netdev);
+
 	switch (sset) {
 	/* now we don't support test */
 	case ETH_SS_TEST:
 		return RNPGBE_TEST_LEN;
 	case ETH_SS_STATS:
-		return RNPGBE_STATS_LEN;
+		return (adapter->priv_flags & RNP_PRIV_FLAG_VERBOSE_STATISTICS) ?
+			RNPGBE_STATS_LEN : RNPGBE_BASIC_STATS_LEN;
 	case ETH_SS_PRIV_FLAGS:
-		return RNPGBE_PRIV_FLAGS_STR_LEN;
+		return rnpgbe_priv_flags_count(&adapter->hw);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -3132,6 +3203,7 @@ static u32 rnpgbe_get_priv_flags(struct net_device *netdev)
 {
 	struct rnpgbe_adapter *adapter =
 		(struct rnpgbe_adapter *)netdev_priv(netdev);
+	struct rnpgbe_hw *hw = &adapter->hw;
 	u32 priv_flags = 0;
 
 	//if (adapter->priv_flags & RNP_PRIV_FLAG_MAC_LOOPBACK)
@@ -3172,6 +3244,12 @@ static u32 rnpgbe_get_priv_flags(struct net_device *netdev)
 		priv_flags |= RNPGBE_LLDP_EN;
 	if (adapter->priv_flags & RNP_PRIV_FLAG_LINK_DOWN_ON_CLOSE)
 		priv_flags |= RNPGBE_FORCE_CLOSE;
+	if ((adapter->priv_flags & RNP_PRIV_FLAG_LINK_JITTER_PROTECT) &&
+	    hw->jitter_cap)
+		priv_flags |= RNPGBE_JITTER_PROTECT;
+
+	if (adapter->priv_flags & RNP_PRIV_FLAG_VERBOSE_STATISTICS)
+		priv_flags |= RNPGBE_VERBOSE_STATISTICS;
 
 	return priv_flags;
 }
@@ -3180,17 +3258,26 @@ static int rnpgbe_set_priv_flags(struct net_device *netdev, u32 priv_flags)
 {
 	struct rnpgbe_adapter *adapter =
 		(struct rnpgbe_adapter *)netdev_priv(netdev);
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
-	struct rnpgbe_eth_info *eth = &hw->eth;
-	struct rnpgbe_mac_info *mac = &hw->mac;
+	struct rnpgbe_dma_info *dma;
+	struct rnpgbe_eth_info *eth;
+	struct rnpgbe_mac_info *mac;
+	struct rnpgbe_hw *hw;
 	u32 data_old;
 	u32 data_new;
 
+	hw = &adapter->hw;
+	dma = &hw->dma;
+	eth = &hw->eth;
+	mac = &hw->mac;
+
 	data_old = dma_rd32(dma, RNP_DMA_CONFIG);
 	data_new = data_old;
-	dbg("data old is %x\n", data_old);
 
+	/* validate unsupported features before any side effect */
+	if (!hw->jitter_cap && (priv_flags & RNPGBE_JITTER_PROTECT)) {
+		netdev_err(netdev, "firmware not support jitter protect.\n");
+		return -EOPNOTSUPP;
+	}
 	//if (priv_flags & RNPGBE_MAC_LOOPBACK) {
 	//	SET_BIT(rnpgbe_mac_loopback, data_new);
 	//	adapter->priv_flags |= RNP_PRIV_FLAG_MAC_LOOPBACK;
@@ -3376,8 +3463,25 @@ skip_setup_vf_vlan:
 						rnpgbe_driver_force_control_phy);
 		}
 	} else if (priv_flags & RNPGBE_FORCE_CLOSE) {
-		rnpgbe_err("firmware not support set this feature.\n");
+		netdev_err(netdev, "firmware not support set this feature.\n");
 		return -1;
+	}
+
+	/* if jitter protect */
+	if (hw->jitter_cap) {
+		if (priv_flags & RNPGBE_JITTER_PROTECT) {
+			if (!(adapter->priv_flags & RNP_PRIV_FLAG_LINK_JITTER_PROTECT)) {
+				adapter->priv_flags |= RNP_PRIV_FLAG_LINK_JITTER_PROTECT;
+				if (hw->ops.driver_status)
+					hw->ops.driver_status(hw, true,
+						rnpgbe_driver_jitter_control_phy);
+			}
+		} else if (adapter->priv_flags & RNP_PRIV_FLAG_LINK_JITTER_PROTECT) {
+			adapter->priv_flags &= (~RNP_PRIV_FLAG_LINK_JITTER_PROTECT);
+			if (hw->ops.driver_status)
+				hw->ops.driver_status(hw, false,
+						rnpgbe_driver_jitter_control_phy);
+		}
 	}
 
 	if (priv_flags & RNPGBE_8023_PRIO) {
@@ -3407,6 +3511,11 @@ skip_setup_vf_vlan:
 		else
 			hw->ops.set_tcp_sync_remapping(hw, adapter->tcp_sync_queue, true, false);
 	}
+
+	if (priv_flags & RNPGBE_VERBOSE_STATISTICS)
+		adapter->priv_flags |= RNP_PRIV_FLAG_VERBOSE_STATISTICS;
+	else
+		adapter->priv_flags &= ~RNP_PRIV_FLAG_VERBOSE_STATISTICS;
 
 	if (data_old != data_new)
 		dma_wr32(dma, RNP_DMA_CONFIG, data_new);
@@ -3438,15 +3547,33 @@ static void rnpgbe_get_ethtool_stats(struct net_device *netdev,
 				  *(u64 *)p :
 				  *(u32 *)p;
 	}
-	for (j = 0; j < RNPGBE_HWSTRINGS_STATS_LEN; j++, i++) {
-		p = (char *)adapter + rnpgbe_hwstrings_stats[j].stat_offset;
+	for (j = 0; j < RNPGBE_HWSTRINGS_COMMON_STATS_LEN; j++, i++) {
+		p = (char *)adapter + rnpgbe_hwstrings_common_stats[j].stat_offset;
 		data[i] =
-			(rnpgbe_hwstrings_stats[j].sizeof_stat == sizeof(u64)) ?
+			(rnpgbe_hwstrings_common_stats[j].sizeof_stat == sizeof(u64)) ?
 				*(u64 *)p :
 				*(u32 *)p;
 	}
 
 	BUG_ON(RNP_NUM_TX_QUEUES != RNP_NUM_RX_QUEUES);
+
+	if (!(adapter->priv_flags & RNP_PRIV_FLAG_VERBOSE_STATISTICS)) {
+		for (j = 0; j < RNP_NUM_TX_QUEUES; j++) {
+			ring = adapter->tx_ring[j];
+			data[i++] = ring ? ring->stats.packets : 0;
+			data[i++] = ring ? ring->stats.bytes : 0;
+			ring = adapter->rx_ring[j];
+			data[i++] = ring ? ring->stats.packets : 0;
+			data[i++] = ring ? ring->stats.bytes : 0;
+		}
+		return;
+	}
+
+	for (j = 0; j < RNPGBE_HWSTRINGS_VERBOSE_STATS_LEN; j++, i++) {
+		p = (char *)adapter + rnpgbe_hwstrings_verbose_stats[j].stat_offset;
+		data[i] = (rnpgbe_hwstrings_verbose_stats[j].sizeof_stat == sizeof(u64)) ?
+			  *(u64 *)p : *(u32 *)p;
+	}
 
 	for (j = 0; j < RNP_NUM_TX_QUEUES; j++) {
 		/* tx-ring */
@@ -3476,7 +3603,6 @@ static void rnpgbe_get_ethtool_stats(struct net_device *netdev,
 			data[i++] = 0;
 			data[i++] = 0;
 			/* rx */
-			data[i++] = 0;
 			data[i++] = 0;
 			data[i++] = 0;
 			data[i++] = 0;
@@ -3553,7 +3679,6 @@ static void rnpgbe_get_ethtool_stats(struct net_device *netdev,
 			data[i++] = 0;
 			data[i++] = 0;
 			data[i++] = 0;
-			data[i++] = 0;
 			continue;
 		}
 		data[i++] = ring->stats.packets;
@@ -3583,7 +3708,6 @@ static void rnpgbe_get_ethtool_stats(struct net_device *netdev,
 		data[i++] = ring->rx_stats.rx_equal_count;
 		data[i++] = ring->rx_stats.rx_clean_times;
 		data[i++] = ring->rx_stats.rx_clean_count;
-		data[i++] = ring->rx_stats.rx_resync;
 	}
 }
 
@@ -3803,7 +3927,7 @@ static s32 gmac_fc_mode(struct rnpgbe_mac_info *mac)
 		flow |= GMAC_FLOW_CTRL_TFE;
 		break;
 	default:
-		hw_dbg(hw, "Flow control param set incorrectly\n");
+		dev_warn(HW_TO_DEV(hw), "Flow control param set incorrectly\n");
 		ret_val = RNP_ERR_CONFIG;
 		goto out;
 	}
@@ -3985,11 +4109,11 @@ static void gmac_pmt(struct rnpgbe_mac_info *mac,
 	unsigned int pmt = 0;
 
 	if (mode & RNP_WUFC_MAG) {
-		rnpgbe_dbg("GMAC: WOL Magic frame\n");
+		pr_debug("GMAC: WOL Magic frame\n");
 		pmt |= magic_pkt_en;
 	}
 	if (mode & RNP_WUFC_EX) {
-		rnpgbe_dbg("GMAC: WOL on global unicast\n");
+		pr_debug("GMAC: WOL on global unicast\n");
 		pmt |= global_unicast | wake_up_frame_en;
 	}
 	/* only pmt down not ocp */

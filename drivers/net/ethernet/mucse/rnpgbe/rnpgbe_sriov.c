@@ -28,7 +28,7 @@ static int __rnpgbe_enable_sriov(struct rnpgbe_adapter *adapter)
 	/* sriov and dcb cannot open together */
 	/* reset numtc */
 	netdev_reset_tc(adapter->netdev);
-	e_info(probe, "SR-IOV enabled with %d VFs\n", adapter->num_vfs);
+	netdev_dbg(adapter->netdev, "SR-IOV enabled with %d VFs\n", adapter->num_vfs);
 
 	/* Enable VMDq flag so device will be set in VM mode */
 	adapter->flags |= RNP_FLAG_VMDQ_ENABLED;
@@ -101,6 +101,7 @@ static int __rnpgbe_enable_sriov(struct rnpgbe_adapter *adapter)
 
 void rnpgbe_enable_sriov_true(struct rnpgbe_adapter *adapter)
 {
+	struct device *dev = &adapter->pdev->dev;
 	int err = 0;
 
 	if (!(adapter->flags & RNP_FLAG_SRIOV_ENABLED))
@@ -110,8 +111,8 @@ void rnpgbe_enable_sriov_true(struct rnpgbe_adapter *adapter)
 
 	err = pci_enable_sriov(adapter->pdev, adapter->num_vfs);
 	if (err) {
-		pr_debug("Failed to enable PCI sriov: %d num %d\n", err, adapter->num_vfs);
-		pr_debug("We cannot handle this error\n");
+		dev_err(dev, "Failed to enable PCI sriov: %d num %d\n", err, adapter->num_vfs);
+		dev_err(dev, "We cannot handle this error\n");
 	}
 
 	adapter->flags |= RNP_FLAG_VF_INIT_DONE;
@@ -153,7 +154,8 @@ void rnpgbe_enable_sriov(struct rnpgbe_adapter *adapter)
 			min_t(unsigned int, adapter->num_vfs, hw->max_vfs - 1);
 
 		if (__rnpgbe_enable_sriov(adapter)) {
-			pr_debug("Failed to alloc memory for sriov\n");
+			dev_err(&adapter->pdev->dev,
+				"Failed to alloc memory for sriov\n");
 			adapter->num_vfs = 0;
 		}
 
@@ -202,7 +204,7 @@ int rnpgbe_disable_sriov(struct rnpgbe_adapter *adapter)
 		time++;
 
 		if (time > 100) {
-			e_err(drv, "wait flags timeout\n");
+			pr_debug("wait flags timeout\n");
 			break;
 		}
 	}
@@ -314,8 +316,9 @@ static int rnpgbe_pci_sriov_enable(struct pci_dev *dev, int num_vfs)
 	adapter->flags |= RNP_FLAG_SRIOV_INIT_DONE;
 	err = pci_enable_sriov(dev, num_vfs);
 	if (err) {
-		e_dev_warn("Failed to enable PCI sriov: %d num %d\n", err,
-			   num_vfs);
+		dev_warn(&dev->dev,
+			 "Failed to enable PCI sriov: %d num %d\n",
+			 err, num_vfs);
 		rnpgbe_disable_sriov(adapter);
 		rnpgbe_sriov_reinit(adapter);
 		goto err_out;
@@ -363,6 +366,10 @@ static int rnpgbe_set_vf_multicasts(struct rnpgbe_adapter *adapter,
 
 	/* only so many hash values supported */
 	entries = min(entries, RNP_MAX_VF_MC_ENTRIES);
+	/* also cap to what the mailbox buffer can actually carry, in case a
+	 * misbehaving/old VF claims more entries than fit
+	 */
+	entries = min(entries, RNP_VF_MBX_MAX_MC_ENTRIES);
 
 	/*
 	 * salt away the number of multi cast addresses assigned
@@ -413,8 +420,8 @@ void rnpgbe_restore_vf_macvlans(struct rnpgbe_adapter *adapter)
 	list_for_each(pos, &adapter->vf_mvs.l) {
 		entry = list_entry(pos, struct vf_macvlans, l);
 		if (!entry->free) {
-			hw_dbg(hw, "  vf:%d MACVLAN: RAR[%d] <= %pM\n",
-			       entry->vf, entry->rar_entry, entry->vf_macvlan);
+			dev_dbg(HW_TO_DEV(hw), "  vf:%d MACVLAN: RAR[%d] <= %pM\n",
+				entry->vf, entry->rar_entry, entry->vf_macvlan);
 
 			if (hw->feature_flags & RNP_NET_FEATURE_VF_FIXED) {
 				hw->ops.set_rar_with_vf(hw, entry->vf_macvlan,
@@ -623,11 +630,16 @@ static void rnpgbe_set_vf_vector(struct rnpgbe_adapter *adapter,
 
 static int rnpgbe_vf_reset_msg(struct rnpgbe_adapter *adapter, u32 vf)
 {
-	unsigned char *vf_mac = adapter->vfinfo[vf].vf_mac_addresses;
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_eth_info *eth = &hw->eth;
 	u32 msgbuf[RNP_VF_PERMADDR_MSG_LEN];
-	u8 *addr = (u8 *)(&msgbuf[1]);
+	struct rnpgbe_eth_info *eth;
+	unsigned char *vf_mac;
+	struct rnpgbe_hw *hw;
+	u8 *addr;
+
+	vf_mac = adapter->vfinfo[vf].vf_mac_addresses;
+	hw = &adapter->hw;
+	addr = (u8 *)(&msgbuf[1]);
+	eth = &hw->eth;
 
 	/* force close rx start for this vf */
 	writel(0, hw->hw_addr + 0x1010 + 0x100 * vf);
@@ -722,16 +734,16 @@ static int rnpgbe_set_vf_mac_addr(struct rnpgbe_adapter *adapter, u32 *msgbuf,
 	u8 *new_mac = ((u8 *)(&msgbuf[1]));
 
 	if (!is_valid_ether_addr(new_mac)) {
-		e_warn(drv, "VF %d attempted to set invalid mac\n", vf);
+		netdev_warn(adapter->netdev, "VF %d attempted to set invalid mac\n", vf);
 		return -1;
 	}
 
 	if (adapter->vfinfo[vf].pf_set_mac &&
 	    memcmp(adapter->vfinfo[vf].vf_mac_addresses, new_mac, ETH_ALEN)) {
-		e_warn(drv,
-		       "VF %d attempted to override administratively set MAC address\n"
-		       "Reload the VF driver to resume operations\n",
-		       vf);
+		netdev_warn(adapter->netdev,
+			    "VF %d attempted to override administratively set MAC address\n"
+			    "Reload the VF driver to resume operations\n",
+			    vf);
 		return -1;
 	}
 	rnpgbe_set_vf_mac(adapter, vf, new_mac);
@@ -747,18 +759,20 @@ static int rnpgbe_set_vf_vlan_msg(struct rnpgbe_adapter *adapter, u32 *msgbuf,
 	int err;
 
 	if (adapter->vfinfo[vf].pf_vlan) {
-		e_warn(drv,
-		       "VF %d attempted to override administratively set VLAN "
-		       "configuration\n"
-		       "Reload the VF driver to resume operations\n",
-		       vf);
+		netdev_warn(adapter->netdev,
+			    "VF %d attempted to override administratively set VLAN "
+			    "configuration\n"
+			    "Reload the VF driver to resume operations\n",
+			    vf);
 		return -1;
 	}
 
-	if (add && adapter->vfinfo[vf].vlan_count) {
-		e_warn(drv, "VF %d attempted to set more than 1 vlan", vf);
-		e_warn(drv, " vlan now %d, try to set %d\n",
-		       adapter->vfinfo[vf].vf_vlan, vid);
+	if ((add) && adapter->vfinfo[vf].vlan_count) {
+		netdev_warn(adapter->netdev,
+			    "VF %d attempted to set more than 1 vlan", vf);
+		netdev_warn(adapter->netdev,
+			    " vlan now %d, try to set %d\n",
+			    adapter->vfinfo[vf].vf_vlan, vid);
 		return -1;
 	}
 
@@ -805,23 +819,26 @@ static int rnpgbe_set_vf_macvlan_msg(struct rnpgbe_adapter *adapter,
 	int err;
 
 	if (adapter->vfinfo[vf].pf_set_mac && index > 0) {
-		e_warn(drv,
-		       "VF %d requested MACVLAN filter but is administratively denied\n",
-		       vf);
+		netdev_warn(adapter->netdev,
+			    "VF %d requested MACVLAN filter but is administratively denied\n",
+			    vf);
 		return -1;
 	}
 
 	/* An non-zero index indicates the VF is setting a filter */
 	if (index) {
 		if (!is_valid_ether_addr(new_mac)) {
-			e_warn(drv, "VF %d attempted to set invalid mac\n", vf);
+			netdev_warn(adapter->netdev,
+				    "VF %d attempted to set invalid mac\n", vf);
 			return -1;
 		}
 	}
 
 	err = rnpgbe_set_vf_macvlan(adapter, vf, index, new_mac);
 	if (err == -ENOSPC)
-		e_warn(drv, "VF %d has requested a MACVLAN filter but there is no space\n", vf);
+		netdev_warn(adapter->netdev,
+			    "VF %d has requested a MACVLAN but there is no space\n",
+			    vf);
 
 	return err < 0;
 }
@@ -834,12 +851,53 @@ static int rnpgbe_negotiate_vf_api(struct rnpgbe_adapter *adapter, u32 *msgbuf,
 	return 0;
 }
 
+/* Registers a VF is allowed to read through the RNP_VF_REG_RD mailbox
+ * command.  The shipped VF driver does not issue this command (it learns
+ * the version from the reset response); the entry only preserves
+ * compatibility for out-of-tree users.  Add new entries only after an
+ * explicit security review.
+ */
+static const u32 rnpgbe_vf_readable_regs[] = {
+	RNP_DMA_VERSION, /* chip-global, read-only */
+};
+
+static bool rnpgbe_vf_reg_is_readable(u32 reg)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(rnpgbe_vf_readable_regs); i++)
+		if (reg == rnpgbe_vf_readable_regs[i])
+			return true;
+
+	return false;
+}
+
 static int rnpgbe_get_vf_reg(struct rnpgbe_adapter *adapter, u32 *msgbuf,
 			     u32 vf)
 {
+	struct rnpgbe_hw *hw = &adapter->hw;
 	u32 reg = msgbuf[1];
 
-	msgbuf[1] = hw_rd32(&adapter->hw, reg);
+	/* The VF supplies the offset.  Only allow 4-byte aligned offsets
+	 * inside the ioremapped NIC BAR (BAR2, fully mapped into
+	 * hw->hw_addr) and present on the allowlist; anything else would
+	 * let a malicious VF read arbitrary PF registers (other VFs'
+	 * mailbox/ring state, firmware control) or fault the host by
+	 * reading past the mapping.
+	 */
+	if ((reg & 0x3) ||
+	    pci_resource_len(adapter->pdev, RNP_NIC_BAR) < sizeof(u32) ||
+	    reg > pci_resource_len(adapter->pdev, RNP_NIC_BAR) - sizeof(u32) ||
+	    !rnpgbe_vf_reg_is_readable(reg)) {
+		if (net_ratelimit())
+			netdev_warn(adapter->netdev,
+				    "VF %d denied register read at 0x%08x\n",
+				    vf, reg);
+		msgbuf[1] = 0;
+		return -EPERM;
+	}
+
+	msgbuf[1] = hw_rd32(hw, reg);
 
 	return 0;
 }
@@ -850,8 +908,9 @@ static int rnpgbe_set_vf_mtu(struct rnpgbe_adapter *adapter, u32 *msgbuf,
 	struct net_device *netdev = adapter->netdev;
 
 	if (msgbuf[1] > netdev->mtu) {
-		e_dev_warn("vf %d try to change %d mtu to %d (too large)\n",
-			   vf, netdev->mtu, msgbuf[1]);
+		netdev_warn(netdev,
+			    "vf %d try to change %d mtu to %d (too large)\n",
+			    vf, netdev->mtu, msgbuf[1]);
 		return -1;
 	} else {
 		return 0;
@@ -1043,7 +1102,7 @@ static int rnpgbe_rcv_msg_from_vf(struct rnpgbe_adapter *adapter, u32 vf)
 		retval = rnpgbe_vf_get_stats_clr(adapter, msgbuf, vf);
 		break;
 	default:
-		e_err(drv, "Unhandled Msg %8.8x\n", msgbuf[0]);
+		pr_err("Unhandled Msg %8.8x\n", msgbuf[0]);
 		retval = RNP_ERR_MBX;
 		break;
 	}
@@ -1090,7 +1149,8 @@ void rnpgbe_msg_task(struct rnpgbe_adapter *adapter)
 		if (test_and_set_bit(__VF_MBX_USED,
 				     &adapter->vfinfo[vf].status)) {
 			adapter->miss_time++;
-			e_info(drv, "we missed some irqs %d\n", vf);
+			netdev_info(adapter->netdev,
+				    "we missed some irqs %d\n", vf);
 			continue;
 		}
 
@@ -1109,9 +1169,12 @@ static int rnpgbe_msg_post_status_signle_link(struct rnpgbe_adapter *adapter,
 					      int vf,
 					      int link_state)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_mbx_info *mbx = &hw->mbx;
 	u32 msgbuf[RNP_VFMAILBOX_SIZE];
+	struct rnpgbe_mbx_info *mbx;
+	struct rnpgbe_hw *hw;
+
+	hw = &adapter->hw;
+	mbx = &hw->mbx;
 
 	msgbuf[0] = RNP_PF_SET_LINK | (vf << RNP_VNUM_OFFSET);
 	switch (link_state) {
@@ -1127,6 +1190,8 @@ static int rnpgbe_msg_post_status_signle_link(struct rnpgbe_adapter *adapter,
 		else
 			msgbuf[1] = 0;
 		break;
+	default:
+		return -EINVAL;
 	}
 	return mbx->ops.write(hw, msgbuf, 2, vf);
 }
@@ -1134,9 +1199,12 @@ static int rnpgbe_msg_post_status_signle_link(struct rnpgbe_adapter *adapter,
 static int rnpgbe_msg_post_status_signle(struct rnpgbe_adapter *adapter,
 					 enum PF_STATUS status, int vf)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_mbx_info *mbx = &hw->mbx;
 	u32 msgbuf[RNP_VFMAILBOX_SIZE];
+	struct rnpgbe_mbx_info *mbx;
+	struct rnpgbe_hw *hw;
+
+	hw = &adapter->hw;
+	mbx = &hw->mbx;
 
 	switch (status) {
 	case PF_FCS_STATUS:
@@ -1245,7 +1313,7 @@ int rnpgbe_get_vf_ringnum(struct rnpgbe_hw *hw, int vf, int num)
 int rnpgbe_setup_ring_maxrate(struct rnpgbe_adapter *adapter, int ring,
 			      u64 max_rate)
 {
-	int samples_1sec = adapter->hw.usecstocount * 100000;
+	u32 samples_1sec = adapter->hw.usecstocount * 100000;
 	struct rnpgbe_dma_info *dma = &adapter->hw.dma;
 
 	dma_ring_wr32(dma, RING_OFFSET(ring) + RNP_DMA_REG_TX_FLOW_CTRL_TM,
@@ -1383,7 +1451,7 @@ out:
 	return err;
 }
 
-#if IS_ENABLED(CONFIG_PCI_IOV)
+#ifdef CONFIG_PCI_IOV
 int rnpgbe_ndo_set_vf_spoofchk(struct net_device *netdev, int vf, bool setting)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
@@ -1418,7 +1486,7 @@ int rnpgbe_ndo_set_vf_trust(struct net_device *netdev, int vf, bool setting)
 		return 0;
 
 	adapter->vfinfo[vf].trusted = setting;
-	e_info(drv, "VF %u is %strusted\n", vf, setting ? "" : "not ");
+	netdev_info(netdev, "VF %u is %strusted\n", vf, setting ? "" : "not ");
 
 	return 0;
 }

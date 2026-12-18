@@ -599,15 +599,15 @@ struct rnpgbe_hw_stats {
 	u64 vlan_add_cnt;
 	u64 vlan_strip_cnt;
 	//=== error
-	u64 invalid_droped_packets;
-	u64 filter_dropped_packets;
+	u64 invalid_packets;
+	u64 filter_notmatch_packets;
 	//== drop ==
-	u64 rx_capabity_lost;
-	u64 host_l2_match_drop;
-	u64 redir_input_match_drop;
-	u64 redir_etype_match_drop;
-	u64 redir_tcp_syn_match_drop;
-	u64 redir_tuple5_match_drop;
+	u64 rx_capability_lost_count;
+	u64 host_l2_notmatch_count;
+	u64 redir_input_notmatch_count;
+	u64 redir_etype_notmatch_count;
+	u64 redir_tcp_syn_notmatch_count;
+	u64 redir_tuple5_notmatch_count;
 	u64 redir_tcam_match_drop;
 
 	u64 bmc_dropped_packets;
@@ -729,6 +729,8 @@ enum {
 	rnpgbe_driver_insmod,
 	rnpgbe_driver_suspuse,
 	rnpgbe_driver_force_control_phy,
+	rnpgbe_driver_virtuart,
+	rnpgbe_driver_jitter_control_phy,
 };
 
 struct rnpgbe_hw_operations {
@@ -1059,6 +1061,13 @@ struct rnpgbe_mbx_info {
 	u16 cpu_req;
 	u16 cpu_ack;
 
+	struct mbx_req_cookie cookie;
+	/* Protects mailbox cookie data, tokens and completion state. */
+	spinlock_t cookie_lock;
+	u64 cookie_token;
+	u64 cookie_active;
+	u64 cookie_done;
+	bool cookie_active_valid;
 	/* lock */
 	struct mutex lock;
 
@@ -1216,6 +1225,9 @@ struct rnpgbe_hw {
 	int fw_version;
 	int force_en;
 	int force_cap;
+	int virt_uart;
+	int jitter_en;
+	int jitter_cap;
 	u32 driver_version;
 	u8 sfp_connector;
 
