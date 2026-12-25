@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #ifndef _RNPGBEVF_REGS_H_
 #define _RNPGBEVF_REGS_H_
@@ -41,7 +41,7 @@ enum NIC_MODE {
 #define RNPGBE_DMA_REG_RX_INT_DELAY_PKTCNT (0x4c)
 #define RNPGBE_DMA_REG_RX_ARB_DEF_LVL (0x50)
 #define PCI_DMA_REG_RX_DESC_TIMEOUT_TH (0x54)
-#define PCI_DMA_REG_RX_SCATTER_LENGH (0x58)
+#define PCI_DMA_REG_RX_SCATTER_LENGTH (0x58)
 /* TX-Queue Registers */
 #define RNPGBE_DMA_REG_TX_DESC_BUF_BASE_ADDR_HI (0x60)
 #define RNPGBE_DMA_REG_TX_DESC_BUF_BASE_ADDR_LO (0x64)
@@ -84,7 +84,7 @@ enum NIC_MODE {
 #define VF_NUM_REG 0xa3000
 #define VF_NUM_REG_N10 0x75f000
 #define VF_NUM_REG_N500 (0xe000)
-/* 8bit: 7:vf_actiove 6:fun0/fun1 [5:0]:vf_num */
+/* 8bit: 7:vf_active 6:fun0/fun1 [5:0]:vf_num */
 #define VF_NUM(vfnum, fun) ((1 << 7) | (((fun) & 0x1) << 6) | ((vfnum) & 0x3f))
 #define PF_NUM(fun) (((fun) & 0x1) << 6)
 
@@ -125,8 +125,5 @@ static inline unsigned int p_rnpgbevf_rd_reg(void *reg)
 		       (hw)->hw_addr + (reg), (val), __LINE__, __FILE__);      \
 		iowrite32((val), (hw)->hw_addr + (reg));                       \
 	} while (0)
-
-/* ==== log helper === */
-#define hw_dbg(hw, fmt, args...)
 
 #endif /* _RNPGBEVF_REGS_H_ */

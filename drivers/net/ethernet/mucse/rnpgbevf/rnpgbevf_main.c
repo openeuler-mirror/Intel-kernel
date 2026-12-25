@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -30,12 +30,11 @@
 
 #include <net/xdp_sock_drv.h>
 
-#define CONFIG_BAR4_PFVFNUM 0
 char rnpgbevf_driver_name[] = "rnpgbevf";
 static const char rnpgbevf_driver_string[] =
 	"Mucse(R) 1 Gigabit PCI Express Virtual Function Network Driver";
 
-#define DRV_VERSION "1.0.1"
+#define DRV_VERSION "1.2.2.0"
 const char rnpgbevf_driver_version[] = DRV_VERSION;
 static const char rnpgbevf_copyright[] =
 	"Copyright (c) 2020 - 2025 Mucse Corporation.";
@@ -97,7 +96,7 @@ static void rnpgbevf_put_rx_buffer(struct rnpgbevf_ring *rx_ring,
 #endif /* OPTM_WITH_LPAGE */
 
 /**
- * rnpgbevf_set_ivar - set IVAR registers - maps interrupt causes to vectors
+ * rnpgbevf_set_ring_vector - set IVAR registers - maps interrupt causes to vectors
  * @adapter: pointer to adapter struct
  * @direction: 0 for Rx, 1 for Tx, -1 for other causes
  * @queue: queue to map the corresponding interrupt to
@@ -112,7 +111,7 @@ static void rnpgbevf_set_ring_vector(struct rnpgbevf_adapter *adapter,
 	data = hw->vfnum << 24;
 	data |= (rnpgbevf_msix_vector << 8);
 	data |= (rnpgbevf_msix_vector << 0);
-	DPRINTK(IFUP, INFO,
+	dev_dbg(&adapter->pdev->dev,
 		"Set Ring-Vector queue:%d (reg:0x%x) <-- Rx-MSIX:%d, Tx-MSIX:%d\n",
 		rnpgbevf_queue, RING_VECTOR(rnpgbevf_queue),
 		rnpgbevf_msix_vector, rnpgbevf_msix_vector);
@@ -151,11 +150,11 @@ static bool rnpgbevf_clean_tx_irq(struct rnpgbevf_q_vector *q_vector,
 				  struct rnpgbevf_ring *tx_ring)
 {
 	struct rnpgbevf_adapter *adapter = q_vector->adapter;
-	struct rnpgbevf_tx_buffer *tx_buffer;
-	struct rnp_tx_desc *tx_desc;
 	unsigned int total_bytes = 0, total_packets = 0;
 	unsigned int budget = adapter->tx_work_limit;
 	unsigned int i = tx_ring->next_to_clean;
+	struct rnpgbevf_tx_buffer *tx_buffer;
+	struct rnp_tx_desc *tx_desc;
 
 	if (test_bit(__RNPVF_DOWN, &adapter->state))
 		return true;
@@ -302,7 +301,7 @@ static inline void rnpgbevf_rx_checksum(struct rnpgbevf_ring *ring,
 	if (!(ring->netdev->features & NETIF_F_RXCSUM))
 		return;
 
-	/* vxlan packet handle ? */
+	/* handle vxlan packet ? */
 
 	if (!(ring->ring_flags & RNPVF_RING_NO_TUNNEL_SUPPORT)) {
 		if (rnpgbevf_get_stat(rx_desc, RNPGBE_RXD_STAT_TUNNEL_MASK) ==
@@ -313,7 +312,7 @@ static inline void rnpgbevf_rx_checksum(struct rnpgbevf_ring *ring,
 		}
 	}
 
-	/* if L3/L4  error:ignore errors from veb(other vf) */
+	/* if L3/L4 error: ignore errors from veb(other vf) */
 	if (unlikely(rnpgbevf_test_staterr(rx_desc, RNPGBE_RXD_STAT_ERR_MASK))) {
 		ring->rx_stats.csum_err++;
 		return;
@@ -353,10 +352,10 @@ static inline void rnpgbevf_update_rx_tail(struct rnpgbevf_ring *rx_ring,
 static void rnpgbevf_alloc_rx_buffers(struct rnpgbevf_ring *rx_ring,
 				      u16 cleaned_count)
 {
-	union rnp_rx_desc *rx_desc;
+	u64 fun_id = ((u64)(rx_ring->vfnum) << (32 + 24));
 	struct rnpgbevf_rx_buffer *bi;
 	u16 i = rx_ring->next_to_use;
-	u64 fun_id = ((u64)(rx_ring->vfnum) << (32 + 24));
+	union rnp_rx_desc *rx_desc;
 	u16 bufsz;
 	/* nothing to do */
 	if (!cleaned_count)
@@ -526,7 +525,7 @@ static inline int rnpgbevf_skb_pad(void)
 #endif
 
 /**
- * rnp_clean_rx_ring - Free Rx Buffers per Queue
+ * rnpgbevf_clean_rx_ring - Free Rx Buffers per Queue
  * @rx_ring: ring to free buffers from
  **/
 static void rnpgbevf_clean_rx_ring(struct rnpgbevf_ring *rx_ring)
@@ -664,10 +663,10 @@ static void rnpgbevf_put_rx_buffer(struct rnpgbevf_ring *rx_ring,
 static void rnpgbevf_alloc_rx_buffers(struct rnpgbevf_ring *rx_ring,
 				      u16 cleaned_count)
 {
-	union rnp_rx_desc *rx_desc;
+	u64 fun_id = ((u64)(rx_ring->vfnum) << (32 + 24));
 	struct rnpgbevf_rx_buffer *bi;
 	u16 i = rx_ring->next_to_use;
-	u64 fun_id = ((u64)(rx_ring->vfnum) << (32 + 24));
+	union rnp_rx_desc *rx_desc;
 	u16 bufsz;
 	/* nothing to do */
 	if (!cleaned_count)
@@ -832,7 +831,7 @@ static void rnpgbevf_put_rx_buffer(struct rnpgbevf_ring *rx_ring,
 
 #endif /* OPTM_WITH_LPAGE */
 
-/* drop this packets if error */
+/* drop these packets on error */
 static bool rnpgbevf_check_csum_error(struct rnpgbevf_ring *rx_ring,
 				      union rnp_rx_desc *rx_desc,
 				      unsigned int size,
@@ -911,9 +910,9 @@ skip_fix:
 /* try to match adapter->vf_vlan with skb->data */
 static void rnpgbevf_match_vlan(struct sk_buff *skb, struct rnpgbevf_adapter *adapter)
 {
-	u16 vid_pf;
 	u8 header[ETH_ALEN + ETH_ALEN];
 	u8 *data = skb->data;
+	u16 vid_pf;
 
 	if (__vlan_get_tag(skb, &vid_pf))
 		return;
@@ -969,6 +968,7 @@ static void rnpgbevf_process_skb_fields(struct rnpgbevf_ring *rx_ring,
 	struct net_device *dev = rx_ring->netdev;
 	struct rnpgbevf_adapter *adapter = netdev_priv(dev);
 	struct rnpgbevf_hw *hw = &adapter->hw;
+	bool vlan_rx;
 
 	rnpgbevf_rx_hash(rx_ring, rx_desc, skb);
 	rnpgbevf_rx_checksum(rx_ring, rx_desc, skb);
@@ -979,7 +979,7 @@ static void rnpgbevf_process_skb_fields(struct rnpgbevf_ring *rx_ring,
 			rnpgbevf_match_vlan(skb, adapter);
 
 		goto skip_vf_vlan;
-		/* if pf not setup vlan, nothing todo */
+		/* if pf not setup vlan, nothing to do */
 		/* ncsi must tx-vlan off, rx-vlan off */
 	} else if (adapter->flags & RNPVF_FLAG_PF_SET_VLAN) {
 		/* if not ncsi, but pf set a vlan */
@@ -999,8 +999,9 @@ static void rnpgbevf_process_skb_fields(struct rnpgbevf_ring *rx_ring,
 	/* if not ncsi, and pf not set a vlan */
 	/* tx-vlan on, with rx-vlan on */
 	/* remove vlan if pf set a vlan */
-	if (((dev->features & NETIF_F_HW_VLAN_CTAG_RX) ||
-	     (dev->features & NETIF_F_HW_VLAN_STAG_RX)) &&
+	vlan_rx = dev->features & (NETIF_F_HW_VLAN_CTAG_RX |
+				   NETIF_F_HW_VLAN_STAG_RX);
+	if (vlan_rx &&
 	    rnpgbevf_test_staterr(rx_desc, RNPGBE_RXD_STAT_VLAN_VALID) &&
 	    !(cpu_to_le16(rx_desc->wb.rev1) & VEB_VF_IGNORE_VLAN)) {
 		u16 vid = le16_to_cpu(rx_desc->wb.vlan);
@@ -1033,14 +1034,14 @@ static bool rnpgbevf_check_src_mac(struct sk_buff *skb,
 				   struct net_device *netdev)
 {
 	char *data = (char *)skb->data;
-	bool ret = false;
 	struct netdev_hw_addr *ha;
+	bool ret = false;
 
 	if (is_multicast_ether_addr(data)) {
 		if (memcmp(data + netdev->addr_len, netdev->dev_addr, netdev->addr_len) == 0) {
 			dev_kfree_skb_any(skb);
 			ret = true;
-			return ret;
+			goto DONE;
 		}
 		/* if src mac equal own mac */
 		netdev_for_each_uc_addr(ha, netdev) {
@@ -1050,6 +1051,7 @@ static bool rnpgbevf_check_src_mac(struct sk_buff *skb,
 			}
 		}
 	}
+DONE:
 	return ret;
 }
 
@@ -1176,8 +1178,8 @@ static unsigned int rnpgbevf_get_headlen(unsigned char *data,
 static void rnpgbevf_pull_tail(struct sk_buff *skb)
 {
 	skb_frag_t *frag = &skb_shinfo(skb)->frags[0];
-	unsigned char *va;
 	unsigned int pull_len;
+	unsigned char *va;
 
 	/*
 	 * it is valid to use page_address instead of kmap since we are
@@ -1289,9 +1291,9 @@ static struct sk_buff *rnpgbevf_build_skb(struct rnpgbevf_ring *rx_ring,
 					  unsigned int size)
 {
 	void *va = page_address(rx_buffer->page) + rx_buffer->page_offset;
+	struct sk_buff *skb;
 	unsigned int truesize = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
 				SKB_DATA_ALIGN(size + RNPVF_SKB_PAD);
-	struct sk_buff *skb;
 
 	/* prefetch first cache line of first page */
 	prefetch(va);
@@ -1320,9 +1322,11 @@ rnpgbevf_get_rx_buffer(struct rnpgbevf_ring *rx_ring,
 	rx_buffer = &rx_ring->rx_buffer_info[rx_ring->next_to_clean];
 	prefetchw(rx_buffer->page);
 
-	rx_buf_dump("rx buf",
-		    page_address(rx_buffer->page) + rx_buffer->page_offset,
-		    rx_desc->wb.len);
+	#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+	print_hex_dump_debug("rx buf", DUMP_PREFIX_OFFSET, 16, 4,
+			     page_address(rx_buffer->page) + rx_buffer->page_offset,
+			     rx_desc->wb.len, false);
+	#endif
 
 	/* we are reusing so sync this buffer for CPU use */
 	dma_sync_single_range_for_cpu(rx_ring->dev, rx_buffer->dma, 0, size,
@@ -1411,7 +1415,7 @@ rnpgbevf_construct_skb(struct rnpgbevf_ring *rx_ring,
 }
 
 /**
- * rnp_clean_rx_irq - Clean completed descriptors from Rx ring - bounce buf
+ * rnpgbevf_clean_rx_irq - Clean completed descriptors from Rx ring - bounce buf
  * @q_vector: structure containing interrupt and ring information
  * @rx_ring: rx descriptor ring to transact packets on
  * @budget: Total limit on number of packets to process
@@ -1428,11 +1432,11 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 				 struct rnpgbevf_ring *rx_ring, int budget)
 {
 	unsigned int total_rx_bytes = 0, total_rx_packets = 0;
-	unsigned int err_packets = 0;
-	unsigned int driver_drop_packets = 0;
-	struct sk_buff *skb = rx_ring->skb;
 	struct rnpgbevf_adapter *adapter = q_vector->adapter;
 	u16 cleaned_count = rnpgbevf_desc_unused(rx_ring);
+	unsigned int driver_drop_packets = 0;
+	struct sk_buff *skb = rx_ring->skb;
+	unsigned int err_packets = 0;
 
 	while (likely(total_rx_packets < budget)) {
 		union rnp_rx_desc *rx_desc;
@@ -1445,17 +1449,20 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 			cleaned_count = 0;
 		}
 		rx_desc = RNPVF_RX_DESC(rx_ring, rx_ring->next_to_clean);
-		rx_buf_dump("rx-desc:", rx_desc, sizeof(*rx_desc));
-		rx_debug_printk("  dd set: %s\n",
-				(rx_desc->wb.cmd & RNPGBE_RXD_STAT_DD) ? "Yes" :
-									 "No");
+		#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+		print_hex_dump_debug("rx-desc:", DUMP_PREFIX_OFFSET, 16, 4,
+				     rx_desc, sizeof(*rx_desc), false);
+		#endif
 
 		if (!rnpgbevf_test_staterr(rx_desc, RNPGBE_RXD_STAT_DD))
 			break;
 
-		rx_debug_printk("queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
-				rx_ring->rnp_queue_idx, rx_ring->next_to_clean,
-				rx_desc->wb.len, rx_ring->next_to_clean);
+		#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+		netdev_dbg(adapter->netdev,
+			   "queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
+			   rx_ring->rnp_queue_idx, rx_ring->next_to_clean,
+			   rx_desc->wb.len, rx_ring->next_to_clean);
+		#endif
 
 		/* handle padding */
 		if ((adapter->priv_flags & RNPVF_PRIV_FLAG_FT_PADDING) &&
@@ -1467,7 +1474,7 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 				size = le16_to_cpu(rx_desc->wb.len);
 			}
 		} else {
-			/* size should not zero */
+			/* size should not be zero */
 			size = le16_to_cpu(rx_desc->wb.len);
 		}
 
@@ -1662,9 +1669,11 @@ rnpgbevf_get_rx_buffer(struct rnpgbevf_ring *rx_ring,
 	prefetchw(rx_buffer->page);
 	*skb = rx_buffer->skb;
 
-	rx_buf_dump("rx buf",
-		    page_address(rx_buffer->page) + rx_buffer->page_offset,
-		    rx_desc->wb.len);
+	#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+	print_hex_dump_debug("rx buf", DUMP_PREFIX_OFFSET, 16, 4,
+			     page_address(rx_buffer->page) + rx_buffer->page_offset,
+			     rx_desc->wb.len, false);
+	#endif
 
 	/* we are reusing so sync this buffer for CPU use */
 	dma_sync_single_range_for_cpu(rx_ring->dev, rx_buffer->dma,
@@ -1722,7 +1731,7 @@ rnpgbevf_construct_skb(struct rnpgbevf_ring *rx_ring,
 }
 
 /**
- * rnp_clean_rx_irq - Clean completed descriptors from Rx ring - bounce buf
+ * rnpgbevf_clean_rx_irq - Clean completed descriptors from Rx ring - bounce buf
  * @q_vector: structure containing interrupt and ring information
  * @rx_ring: rx descriptor ring to transact packets on
  * @budget: Total limit on number of packets to process
@@ -1738,11 +1747,10 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 				 struct rnpgbevf_ring *rx_ring, int budget)
 {
 	unsigned int total_rx_bytes = 0, total_rx_packets = 0;
-	unsigned int err_packets = 0;
-	unsigned int driver_drop_packets = 0;
 	struct rnpgbevf_adapter *adapter = q_vector->adapter;
 	u16 cleaned_count = rnpgbevf_desc_unused(rx_ring);
-	bool xdp_xmit = false;
+	unsigned int driver_drop_packets = 0;
+	unsigned int err_packets = 0;
 	struct xdp_buff xdp;
 
 	xdp.data = NULL;
@@ -1761,17 +1769,20 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 		}
 		rx_desc = RNPVF_RX_DESC(rx_ring, rx_ring->next_to_clean);
 
-		rx_buf_dump("rx-desc:", rx_desc, sizeof(*rx_desc));
-		rx_debug_printk("  dd set: %s\n",
-				(rx_desc->wb.cmd & RNPGBE_RXD_STAT_DD) ? "Yes" :
-									 "No");
+		#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+		print_hex_dump_debug("rx-desc:", DUMP_PREFIX_OFFSET, 16, 4,
+				     rx_desc, sizeof(*rx_desc), false);
+		#endif
 
 		if (!rnpgbevf_test_staterr(rx_desc, RNPGBE_RXD_STAT_DD))
 			break;
 
-		rx_debug_printk("queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
-				rx_ring->rnpgbevf_queue_idx, rx_ring->next_to_clean,
-				rx_desc->wb.len, rx_ring->next_to_clean);
+		#ifdef CONFIG_RNPGBEVF_RX_DEBUG
+		netdev_dbg(adapter->netdev,
+			   "queue:%d  rx-desc:%d has-data len:%d next_to_clean %d\n",
+			   rx_ring->rnpgbevf_queue_idx, rx_ring->next_to_clean,
+			   rx_desc->wb.len, rx_ring->next_to_clean);
+		#endif
 
 		/* handle padding */
 		if ((adapter->priv_flags & RNPVF_PRIV_FLAG_FT_PADDING) &&
@@ -1783,7 +1794,7 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 				size = le16_to_cpu(rx_desc->wb.len);
 			}
 		} else {
-			/* size should not zero */
+			/* size should not be zero */
 			size = le16_to_cpu(rx_desc->wb.len);
 		}
 
@@ -1824,7 +1835,6 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
 
 		if (IS_ERR(skb)) {
 			if (PTR_ERR(skb) == -RNPVF_XDP_TX) {
-				xdp_xmit = true;
 				rnpgbevf_rx_buffer_flip(rx_ring, rx_buffer,
 							size);
 			} else {
@@ -1901,8 +1911,8 @@ static int rnpgbevf_clean_rx_irq(struct rnpgbevf_q_vector *q_vector,
  **/
 static void rnpgbevf_configure_msix(struct rnpgbevf_adapter *adapter)
 {
-	struct rnpgbevf_q_vector *q_vector;
 	struct rnpgbevf_hw *hw = &adapter->hw;
+	struct rnpgbevf_q_vector *q_vector;
 	int i;
 
 	/*
@@ -1977,8 +1987,6 @@ static irqreturn_t rnpgbevf_msix_other(int irq, void *data)
 	struct rnpgbevf_adapter *adapter = data;
 	struct rnpgbevf_hw *hw = &adapter->hw;
 
-	dbg("\n\n !!! %s irq-comming !!!\n", __func__);
-
 	/* link is down by pf */
 	if (test_bit(__RNPVF_MBX_POLLING, &adapter->state))
 		goto NO_WORK_DONE;
@@ -2019,8 +2027,6 @@ static irqreturn_t rnpgbevf_intr(int irq, void *data)
 
 	if (q_vector->rx.ring || q_vector->tx.ring)
 		napi_schedule_irqoff(&q_vector->napi);
-
-	dbg("\n\n !!! %s irq-comming !!!\n", __func__);
 
 	/* link is down by pf */
 	if (test_bit(__RNPVF_MBX_POLLING, &adapter->state))
@@ -2104,9 +2110,9 @@ static void rnpgbevf_check_restart_tx(struct rnpgbevf_q_vector *q_vector,
 __maybe_unused static void
 rnpgbevf_update_ring_itr_rx(struct rnpgbevf_q_vector *q_vector)
 {
-	int new_val = q_vector->itr_rx;
-	int avg_wire_size = 0;
 	struct rnpgbevf_adapter *adapter = q_vector->adapter;
+	int new_val;
+	int avg_wire_size = 0;
 	unsigned int packets;
 
 	/* For non-gigabit speeds, just fix the interrupt rate at 4000
@@ -2164,11 +2170,11 @@ clear_counts:
 }
 
 /**
- * rnpgbevf_poll - NAPI polling calback
+ * rnpgbevf_poll - NAPI polling callback
  * @napi: napi struct with our devices info in it
  * @budget: amount of work driver is allowed to do this pass, in packets
  *
- * This function will clean more than one or more rings associated with a
+ * This function will clean one or more rings associated with a
  * q_vector.
  **/
 static int rnpgbevf_poll(struct napi_struct *napi, int budget)
@@ -2176,8 +2182,8 @@ static int rnpgbevf_poll(struct napi_struct *napi, int budget)
 	struct rnpgbevf_q_vector *q_vector =
 		container_of(napi, struct rnpgbevf_q_vector, napi);
 	struct rnpgbevf_adapter *adapter = q_vector->adapter;
-	struct rnpgbevf_ring *ring;
 	int per_ring_budget, work_done = 0;
+	struct rnpgbevf_ring *ring;
 	bool clean_complete = true;
 	int cleaned_total = 0;
 
@@ -2258,10 +2264,10 @@ static int rnpgbevf_poll(struct napi_struct *napi, int budget)
 static int rnpgbevf_request_msix_irqs(struct rnpgbevf_adapter *adapter)
 {
 	struct net_device *netdev = adapter->netdev;
-	int err;
 	int i = 0;
+	int err;
 
-	DPRINTK(IFUP, INFO, "num_q_vectors:%d\n", adapter->num_q_vectors);
+	netdev_dbg(netdev, "num_q_vectors:%d\n", adapter->num_q_vectors);
 
 	for (i = 0; i < adapter->num_q_vectors; i++) {
 		struct rnpgbevf_q_vector *q_vector = adapter->q_vector[i];
@@ -2282,8 +2288,9 @@ static int rnpgbevf_request_msix_irqs(struct rnpgbevf_adapter *adapter)
 		err = request_irq(entry->vector, &rnpgbevf_msix_clean_rings, 0,
 				  q_vector->name, q_vector);
 		if (err) {
-			rnpgbevf_err("%s:request_irq failed for MSIX interrupt:%d Error: %d\n",
-				     netdev->name, entry->vector, err);
+			netdev_err(adapter->netdev,
+				   "%s:request_irq failed for MSIX interrupt:%d Error: %d\n",
+				   netdev->name, entry->vector, err);
 			goto free_queue_irqs;
 		}
 		irq_set_affinity_hint(entry->vector, &q_vector->affinity_mask);
@@ -2316,7 +2323,7 @@ static int rnpgbevf_free_msix_irqs(struct rnpgbevf_adapter *adapter)
 
 		/* clear the affinity_mask in the IRQ descriptor */
 		irq_set_affinity_hint(entry->vector, NULL);
-		DPRINTK(IFDOWN, INFO, "free irq %s\n", q_vector->name);
+		dev_dbg(&adapter->pdev->dev, "free irq %s\n", q_vector->name);
 		free_irq(entry->vector, q_vector);
 	}
 
@@ -2345,7 +2352,8 @@ static int rnpgbevf_request_irq(struct rnpgbevf_adapter *adapter)
 				  IRQF_SHARED, adapter->netdev->name, adapter);
 	}
 	if (err)
-		rnpgbevf_err("request_irq failed, Error %d\n", err);
+		dev_err(&adapter->pdev->dev,
+			"request_irq failed, Error %d\n", err);
 
 	return err;
 }
@@ -2397,7 +2405,7 @@ static void rnpgbevf_configure_tx_ring(struct rnpgbevf_adapter *adapter,
 
 	ring_wr32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_BASE_ADDR_LO,
 		  (u32)ring->dma);
-	/* dma high address is used for vfnum */
+	/* dma high address is used for vf_num */
 	ring_wr32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_BASE_ADDR_HI,
 		  (u32)(((u64)ring->dma) >> 32) | (hw->vfnum << 24));
 	ring_wr32(ring, RNPGBE_DMA_REG_TX_DESC_BUF_LEN, ring->count);
@@ -2408,9 +2416,9 @@ static void rnpgbevf_configure_tx_ring(struct rnpgbevf_adapter *adapter,
 	rnpgbevf_wr_reg(ring->tail, ring->next_to_use);
 
 	ring_wr32(ring, RNPGBE_DMA_REG_TX_DESC_FETCH_CTRL,
-		  (8 << 0) /*max_water_flow*/
+		  (8 << 0) /* max_water_flow */
 			  | (TSRN500_TX_DEFAULT_BURST
-			     << 16)); /* max-num_descs_peer_read */
+			     << 16)); /* max_num_descs_peer_read */
 
 	ring_wr32(ring, RNPGBE_DMA_REG_TX_INT_DELAY_TIMER,
 		  adapter->tx_usecs * hw->usecstocount);
@@ -2426,8 +2434,8 @@ static void rnpgbevf_configure_tx_ring(struct rnpgbevf_adapter *adapter,
 			status = ring_rd32(ring, RNPGBE_DMA_TX_READY);
 			usleep_range(100, 200);
 			timeout++;
-			rnpgbevf_dbg("wait %d tx ready to 1\n",
-				     ring->rnpgbevf_queue_idx);
+			pr_debug("wait %d tx ready to 1\n",
+				 ring->rnpgbevf_queue_idx);
 		} while ((status != 1) && (timeout < 100));
 
 		if (timeout >= 100)
@@ -2485,14 +2493,14 @@ static void rnpgbevf_configure_rx_ring(struct rnpgbevf_adapter *adapter,
 	ring->next_to_clean = ring_rd32(ring, RNPGBE_DMA_REG_RX_DESC_BUF_HEAD);
 	ring->next_to_use = ring->next_to_clean;
 
-#define SCATER_SIZE (96)
-	if (ring->ring_flags & RNPVF_RING_SCATER_SETUP) {
+#define SCATTER_SIZE (96)
+	if (ring->ring_flags & RNPVF_RING_SCATTER_SETUP) {
 		ring_wr32(ring,
-			  PCI_DMA_REG_RX_SCATTER_LENGH, SCATER_SIZE);
+			  PCI_DMA_REG_RX_SCATTER_LENGTH, SCATTER_SIZE);
 	}
 
 	ring_wr32(ring, RNPGBE_DMA_REG_RX_DESC_FETCH_CTRL,
-		  0 | (TSRN500_RX_DEFAULT_LINE << 0) /*rx-desc-flow*/
+		  (TSRN500_RX_DEFAULT_LINE << 0) /*rx-desc-flow*/
 		  | (TSRN500_RX_DEFAULT_BURST << 16) /*max-read-desc-cnt*/
 	);
 
@@ -2504,13 +2512,8 @@ static void rnpgbevf_configure_rx_ring(struct rnpgbevf_adapter *adapter,
 
 static void rnpgbevf_set_rx_buffer_len(struct rnpgbevf_adapter *adapter)
 {
-	struct net_device *netdev = adapter->netdev;
-	int max_frame = netdev->mtu + ETH_HLEN + ETH_FCS_LEN * 3;
 	struct rnpgbevf_ring *rx_ring;
 	int i;
-
-	if (max_frame < (ETH_FRAME_LEN + ETH_FCS_LEN))
-		max_frame = (ETH_FRAME_LEN + ETH_FCS_LEN);
 
 	for (i = 0; i < adapter->num_rx_queues; i++) {
 		rx_ring = adapter->rx_ring[i];
@@ -2591,7 +2594,7 @@ static int rnpgbevf_vlan_rx_kill_vid(struct net_device *netdev,
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbevf_hw *hw = &adapter->hw;
 	struct rnp_mbx_info *mbx = &hw->mbx;
-	int err = -EOPNOTSUPP;
+	int err;
 
 	if (vid) {
 		spin_lock_bh(&adapter->mbx_lock);
@@ -2600,6 +2603,15 @@ static int rnpgbevf_vlan_rx_kill_vid(struct net_device *netdev,
 		err = hw->mac.ops.set_vfta(hw, vid, 0, false);
 		clear_bit(__RNPVF_MBX_POLLING, &adapter->state);
 		spin_unlock_bh(&adapter->mbx_lock);
+		if (err) {
+			if (err == RNPGBE_ERR_MBX)
+				err = -EIO;
+			else if (err == RNPGBE_ERR_INVALID_ARGUMENT)
+				err = -EACCES;
+			netdev_err(netdev, "Failed to remove VLAN %u: %d\n",
+				   vid, err);
+			return err;
+		}
 		hw->ops.set_veb_vlan(hw, 0, VFNUM(mbx, hw->vfnum));
 	}
 
@@ -2858,18 +2870,18 @@ void rnpgbevf_up(struct rnpgbevf_adapter *adapter)
 
 void rnpgbevf_reset(struct rnpgbevf_adapter *adapter)
 {
-	struct rnpgbevf_hw *hw = &adapter->hw;
 	struct net_device *netdev = adapter->netdev;
+	struct rnpgbevf_hw *hw = &adapter->hw;
 
 	set_bit(__RNPVF_MBX_POLLING, &adapter->state);
 	if (hw->mac.ops.reset_hw(hw))
-		hw_dbg(hw, "PF still resetting\n");
+		dev_dbg(&adapter->pdev->dev, "PF still resetting\n");
 	else
 		hw->mac.ops.init_hw(hw);
 
 	clear_bit(__RNPVF_MBX_POLLING, &adapter->state);
 	if (is_valid_ether_addr(adapter->hw.mac.addr)) {
-		ether_addr_copy(netdev->dev_addr, adapter->hw.mac.addr);
+		eth_hw_addr_set(netdev, adapter->hw.mac.addr);
 		memcpy(netdev->perm_addr, adapter->hw.mac.addr,
 		       netdev->addr_len);
 	}
@@ -3037,8 +3049,6 @@ static netdev_features_t rnpgbevf_fix_features(struct net_device *netdev,
 		else
 			adapter->priv_flags &= ~RNPVF_FLAG_RX_CVLAN_OFFLOAD;
 
-		//if (!(hw->pf_feature & PF_NCSI_EN))
-		//	features |= NETIF_F_HW_VLAN_CTAG_RX;
 		features &= ~NETIF_F_HW_VLAN_CTAG_RX;
 
 		if (features & NETIF_F_HW_VLAN_CTAG_TX)
@@ -3053,8 +3063,6 @@ static netdev_features_t rnpgbevf_fix_features(struct net_device *netdev,
 		else
 			adapter->priv_flags &= ~RNPVF_FLAG_RX_SVLAN_OFFLOAD;
 
-		//if (!(hw->pf_feature & PF_NCSI_EN))
-			//features |= NETIF_F_HW_VLAN_STAG_RX;
 		features &= ~NETIF_F_HW_VLAN_STAG_RX;
 		if (features & NETIF_F_HW_VLAN_STAG_TX)
 			adapter->priv_flags |= RNPVF_FLAG_TX_SVLAN_OFFLOAD;
@@ -3135,9 +3143,9 @@ __maybe_unused static void rnpgbevf_tx_timeout(struct net_device *netdev)
  **/
 static int rnpgbevf_sw_init(struct rnpgbevf_adapter *adapter)
 {
+	struct net_device *netdev = adapter->netdev;
 	struct rnpgbevf_hw *hw = &adapter->hw;
 	struct pci_dev *pdev = adapter->pdev;
-	struct net_device *netdev = adapter->netdev;
 	int err;
 
 	/* PCI config space info */
@@ -3176,7 +3184,7 @@ static int rnpgbevf_sw_init(struct rnpgbevf_adapter *adapter)
 	else if (is_zero_ether_addr(adapter->hw.mac.addr))
 		dev_info(&pdev->dev,
 			 "MAC address not assigned by administrator.\n");
-	ether_addr_copy(netdev->dev_addr, hw->mac.addr);
+	eth_hw_addr_set(netdev, hw->mac.addr);
 
 	if (!is_valid_ether_addr(netdev->dev_addr)) {
 		dev_info(&pdev->dev, "Assigning random MAC address\n");
@@ -3208,10 +3216,11 @@ static int rnpgbevf_sw_init(struct rnpgbevf_adapter *adapter)
 	adapter->rx_ring_item_count = hw->rx_items_count;
 	adapter->dma_channels =
 		min_t(int, hw->mac.max_tx_queues, hw->mac.max_rx_queues);
-	DPRINTK(PROBE, INFO, "tx parameters %d, rx parameters %d\n",
+	dev_dbg(&pdev->dev, "tx parameters %d, rx parameters %d\n",
 		adapter->tx_ring_item_count, adapter->rx_ring_item_count);
 
 	/* set default tx/rx soft count */
+	adapter->sample_interval = 1;
 	adapter->adaptive_rx_coal = 1;
 	adapter->adaptive_tx_coal = 1;
 	adapter->napi_budge = RNPVF_DEFAULT_RX_WORK;
@@ -3232,9 +3241,6 @@ static int rnpgbevf_acquire_msix_vectors(struct rnpgbevf_adapter *adapter,
 					 int vectors)
 {
 	int err = 0;
-	int vector_threshold;
-
-	vector_threshold = MIN_MSIX_COUNT;
 
 	/* The more we get, the more we will assign to Tx/Rx Cleanup
 	 * for the separate queues...where Rx Cleanup >= Tx Cleanup.
@@ -3247,7 +3253,7 @@ static int rnpgbevf_acquire_msix_vectors(struct rnpgbevf_adapter *adapter,
 		vectors = err;
 		err = 0;
 	}
-	DPRINTK(PROBE, INFO, "err:%d, vectors:%d\n", err, vectors);
+	dev_dbg(&adapter->pdev->dev, "err:%d, vectors:%d\n", err, vectors);
 	if (err < 0) {
 		dev_err(&adapter->pdev->dev,
 			"Unable to allocate MSI-X interrupts\n");
@@ -3272,8 +3278,7 @@ static int rnpgbevf_acquire_msix_vectors(struct rnpgbevf_adapter *adapter,
  * This is the top level queue allocation routine.  The order here is very
  * important, starting with the "most" number of features turned on at once,
  * and ending with the smallest set of features.  This way large combinations
- * can be allocated if they're turned on, and smaller combinations are the
- * fallthrough conditions.
+ * can be allocated if they're turned on.
  *
  **/
 static void rnpgbevf_set_num_queues(struct rnpgbevf_adapter *adapter)
@@ -3292,9 +3297,9 @@ static void rnpgbevf_set_num_queues(struct rnpgbevf_adapter *adapter)
  **/
 static int rnpgbevf_set_interrupt_capability(struct rnpgbevf_adapter *adapter)
 {
-	int err = 0;
-	int vector, v_budget;
 	int irq_mode_back = adapter->irq_mode;
+	int vector, v_budget;
+	int err = 0;
 	/*
 	 * It's easy to be greedy for MSI-X vectors, but it really
 	 * doesn't do us much good if we have a lot more vectors
@@ -3325,7 +3330,7 @@ static int rnpgbevf_set_interrupt_capability(struct rnpgbevf_adapter *adapter)
 			adapter->vector_off = NON_Q_VECTORS;
 			adapter->num_q_vectors =
 				adapter->num_msix_vectors - NON_Q_VECTORS;
-			DPRINTK(PROBE, INFO,
+			dev_dbg(&adapter->pdev->dev,
 				"adapter%d alloc vectors: cnt:%d [%d~%d] num_msix_vectors:%d\n",
 				adapter->bd_number, v_budget,
 				adapter->vector_off,
@@ -3374,10 +3379,9 @@ static void rnpgbevf_add_ring(struct rnpgbevf_ring *ring,
 static enum hrtimer_restart irq_miss_check(struct hrtimer *hrtimer)
 {
 	struct rnpgbevf_q_vector *q_vector;
-	struct rnpgbevf_ring *ring;
-	struct rnp_tx_desc *eop_desc;
 	struct rnpgbevf_adapter *adapter;
-	struct rnpgbevf_hw *hw;
+	struct rnp_tx_desc *eop_desc;
+	struct rnpgbevf_ring *ring;
 
 	int tx_next_to_clean;
 	int tx_next_to_use;
@@ -3388,7 +3392,6 @@ static enum hrtimer_restart irq_miss_check(struct hrtimer *hrtimer)
 	q_vector = container_of(hrtimer, struct rnpgbevf_q_vector,
 				irq_miss_check_timer);
 	adapter = q_vector->adapter;
-	hw = &adapter->hw;
 
 	/* If we're already down or resetting, just bail */
 	if (test_bit(__RNPVF_DOWN, &adapter->state) ||
@@ -3457,16 +3460,18 @@ static int rnpgbevf_alloc_q_vector(struct rnpgbevf_adapter *adapter,
 				   int eth_queue_idx, int rnpgbevf_vector,
 				   int rnpgbevf_queue, int r_count, int step)
 {
-	struct rnpgbevf_q_vector *q_vector;
-	struct rnpgbevf_ring *ring;
-	struct rnpgbevf_hw *hw = &adapter->hw;
-	int node = NUMA_NO_NODE;
-	int cpu = -1;
-	int ring_count, size;
-	int txr_count, rxr_count, idx;
 	int rxr_idx = rnpgbevf_queue, txr_idx = rnpgbevf_queue;
+	struct rnpgbevf_hw *hw = &adapter->hw;
+	struct rnpgbevf_q_vector *q_vector;
+	int txr_count, rxr_count, idx;
+	struct rnpgbevf_ring *ring;
+	int node = NUMA_NO_NODE;
+	int ring_count;
+	size_t size;
+	int cpu = -1;
+	struct device *dev = &adapter->pdev->dev;
 
-	DPRINTK(PROBE, INFO,
+	dev_dbg(dev,
 		"eth_queue_idx:%d rnpgbevf_vector:%d(off:%d) ring:%d ring_cnt:%d, step:%d\n",
 		eth_queue_idx, rnpgbevf_vector, adapter->vector_off,
 		rnpgbevf_queue, r_count, step);
@@ -3553,12 +3558,11 @@ static int rnpgbevf_alloc_q_vector(struct rnpgbevf_adapter *adapter,
 		ring->vfnum = hw->vfnum;
 		/* assign ring to adapter */
 		adapter->tx_ring[ring->queue_index] = ring;
-		dbg("adapter->tx_ringp[%d] <= %p\n", ring->queue_index, ring);
 
 		/* update count and index */
 		txr_idx += step;
 
-		DPRINTK(PROBE, INFO,
+		dev_dbg(dev,
 			"vector[%d] <--RNP TxRing:%d, eth_queue:%d\n",
 			rnpgbevf_vector, ring->rnpgbevf_queue_idx,
 			ring->queue_index);
@@ -3591,7 +3595,7 @@ static int rnpgbevf_alloc_q_vector(struct rnpgbevf_adapter *adapter,
 		} else if (hw->board_type == rnp_board_n500) {
 			/* n500 fixed ring size change from large to small */
 			ring->ring_flags |= RNPVF_RING_SIZE_CHANGE_FIX;
-			ring->ring_flags |= RNPVF_RING_SCATER_SETUP;
+			ring->ring_flags |= RNPVF_RING_SCATTER_SETUP;
 			ring->ring_flags |= RNPVF_RING_NO_TUNNEL_SUPPORT;
 			ring->ring_flags |= RNPVF_RING_STAGS_SUPPORT;
 			ring->ring_flags |= RNPVF_RING_VEB_MULTI_FIX;
@@ -3602,7 +3606,7 @@ static int rnpgbevf_alloc_q_vector(struct rnpgbevf_adapter *adapter,
 		} else if (hw->board_type == rnp_board_n210) {
 			/* n210 fixed ring size change from large to small */
 			ring->ring_flags |= RNPVF_RING_SIZE_CHANGE_FIX;
-			ring->ring_flags |= RNPVF_RING_SCATER_SETUP;
+			ring->ring_flags |= RNPVF_RING_SCATTER_SETUP;
 			ring->ring_flags |= RNPVF_RING_NO_TUNNEL_SUPPORT;
 			ring->ring_flags |= RNPVF_RING_STAGS_SUPPORT;
 			ring->ring_flags |= RNPVF_RING_VEB_MULTI_FIX;
@@ -3619,7 +3623,7 @@ static int rnpgbevf_alloc_q_vector(struct rnpgbevf_adapter *adapter,
 
 		/* assign ring to adapter */
 		adapter->rx_ring[ring->queue_index] = ring;
-		DPRINTK(PROBE, INFO,
+		dev_dbg(dev,
 			"vector[%d] <--RNP RxRing:%d, eth_queue:%d\n",
 			rnpgbevf_vector, ring->rnpgbevf_queue_idx,
 			ring->queue_index);
@@ -3655,8 +3659,6 @@ static void rnpgbevf_free_q_vector(struct rnpgbevf_adapter *adapter, int v_idx)
 	struct rnpgbevf_q_vector *q_vector;
 	struct rnpgbevf_ring *ring;
 
-	dbg("v_idx:%d\n", v_idx);
-
 	q_vector = adapter->q_vector[v_idx];
 
 	rnpgbevf_for_each_ring(ring, q_vector->tx)
@@ -3687,8 +3689,8 @@ static void rnpgbevf_free_q_vector(struct rnpgbevf_adapter *adapter, int v_idx)
  **/
 static int rnpgbevf_alloc_q_vectors(struct rnpgbevf_adapter *adapter)
 {
-	int vector_idx = adapter->vector_off;
 	int ring_idx = adapter->hw.queue_ring_base;
+	int vector_idx = adapter->vector_off;
 	int ring_remaing =
 		min_t(int, adapter->num_tx_queues, adapter->num_rx_queues);
 	int ring_step = 1;
@@ -3774,21 +3776,22 @@ int rnpgbevf_init_interrupt_scheme(struct rnpgbevf_adapter *adapter)
 
 	err = rnpgbevf_set_interrupt_capability(adapter);
 	if (err) {
-		hw_dbg(&adapter->hw,
-		       "Unable to setup interrupt capabilities\n");
+		dev_err(&adapter->pdev->dev,
+			"Unable to setup interrupt capabilities\n");
 		goto err_set_interrupt;
 	}
 
 	err = rnpgbevf_alloc_q_vectors(adapter);
 	if (err) {
-		hw_dbg(&adapter->hw, "Unable to allocate memory for queue vectors\n");
+		dev_err(&adapter->pdev->dev,
+			"Unable to allocate memory for queue vectors\n");
 		goto err_alloc_q_vectors;
 	}
 
-	hw_dbg(&adapter->hw,
-	       "Multiqueue %s: Rx Queue count = %u, Tx Queue count = %u\n",
-	       (adapter->num_rx_queues > 1) ? "Enabled" : "Disabled",
-	       adapter->num_rx_queues, adapter->num_tx_queues);
+	dev_dbg(&adapter->pdev->dev,
+		"Multiqueue %s: Rx Queue count = %u, Tx Queue count = %u\n",
+		(adapter->num_rx_queues > 1) ? "Enabled" : "Disabled",
+		adapter->num_rx_queues, adapter->num_tx_queues);
 
 	set_bit(__RNPVF_DOWN, &adapter->state);
 
@@ -3815,38 +3818,15 @@ void rnpgbevf_clear_interrupt_scheme(struct rnpgbevf_adapter *adapter)
 	rnpgbevf_reset_interrupt_capability(adapter);
 }
 
-#define UPDATE_VF_COUNTER_32bit(reg, last_counter, counter)                    \
-	{                                                                      \
-		u32 current_counter = RNPGBE_READ_REG(hw, reg);                \
-		if (current_counter < (last_counter))                            \
-			(counter) += 0x100000000LL;                              \
-		(last_counter) = current_counter;                                \
-		(counter) &= 0xFFFFFFFF00000000LL;                               \
-		(counter) |= current_counter;                                    \
-	}
-
-#define UPDATE_VF_COUNTER_36bit(reg_lsb, reg_msb, last_counter, counter)       \
-	{                                                                      \
-		u64 current_counter_lsb = RNPGBE_READ_REG(hw, reg_lsb);        \
-		u64 current_counter_msb = RNPGBE_READ_REG(hw, reg_msb);        \
-		u64 current_counter =                                          \
-			(current_counter_msb << 32) | current_counter_lsb;     \
-		if (current_counter < (last_counter))                            \
-			(counter) += 0x1000000000LL;                             \
-		(last_counter) = current_counter;                                \
-		(counter) &= 0xFFFFFFF000000000LL;                               \
-		(counter) |= current_counter;                                    \
-	}
-
 /**
  * rnpgbevf_update_stats - Update the board statistics counters.
  * @adapter: board private structure
  **/
 void rnpgbevf_update_stats(struct rnpgbevf_adapter *adapter)
 {
+	struct net_device_stats *net_stats = &adapter->netdev->stats;
 	struct rnpgbevf_hw_stats_own *hw_stats = &adapter->hw_stats;
 	int i;
-	struct net_device_stats *net_stats = &adapter->netdev->stats;
 
 	net_stats->tx_packets = 0;
 	net_stats->tx_bytes = 0;
@@ -3954,15 +3934,15 @@ __maybe_unused static void rnpgbevf_reset_task(struct work_struct *work)
 
 static void rnpgbevf_check_hang_subtask(struct rnpgbevf_adapter *adapter)
 {
-	int i;
 	struct rnpgbevf_ring *tx_ring;
-	u64 tx_next_to_clean_old;
-	u64 tx_next_to_clean;
-	u64 tx_next_to_use;
 	struct rnpgbevf_ring *rx_ring;
-	u64 rx_next_to_clean_old;
-	u64 rx_next_to_clean;
 	union rnp_rx_desc *rx_desc;
+	u64 tx_next_to_clean_old;
+	u64 rx_next_to_clean_old;
+	u64 tx_next_to_clean;
+	u64 rx_next_to_clean;
+	u64 tx_next_to_use;
+	int i;
 
 	/* If we're down or resetting, just bail */
 	if (test_bit(__RNPVF_DOWN, &adapter->state) ||
@@ -4049,21 +4029,21 @@ static void rnpgbevf_check_hang_subtask(struct rnpgbevf_adapter *adapter)
 __maybe_unused static void
 rnpgbevf_auto_itr_moderation(struct rnpgbevf_adapter *adapter)
 {
-	int i;
-	struct rnpgbevf_ring *rx_ring;
 	u64 period = (u64)(jiffies - adapter->last_moder_jiffies);
+	struct rnpgbevf_ring *rx_ring;
+	int i;
 
 	// update jiffies
 	adapter->last_moder_jiffies = jiffies;
 
-	if (!adapter->adaptive_rx_coal ||
-	    period < adapter->sample_interval * HZ) {
+	if (!adapter->adaptive_rx_coal || !period ||
+	    period < (u64)adapter->sample_interval * HZ) {
 		return;
 	}
 
 	/* it is time to check moderation */
 	for (i = 0; i < adapter->num_rx_queues; i++) {
-		u64 x, y, rate;
+		u64 x, rate;
 		u64 rx_packets, packets, rx_pkt_diff;
 
 		rx_ring = adapter->rx_ring[i];
@@ -4073,7 +4053,7 @@ rnpgbevf_auto_itr_moderation(struct rnpgbevf_adapter *adapter)
 		packets = rx_pkt_diff;
 
 		x = packets * HZ;
-		y = do_div(x, period);
+		do_div(x, period);
 		rate = x;
 
 		if (rate != 0) {
@@ -4171,13 +4151,14 @@ static void rnpgbevf_watchdog_task(struct work_struct *work)
 skip_link_check:
 	if (adapter->flags & RNPVF_FLAG_PF_UPDATE_MTU) {
 		adapter->flags &= ~RNPVF_FLAG_PF_UPDATE_MTU;
+		rtnl_lock();
 		if (netdev->mtu > hw->mtu) {
-			netdev->mtu = hw->mtu;
-			rtnl_lock();
-			call_netdevice_notifiers(NETDEV_CHANGEMTU,
-						 adapter->netdev);
-			rtnl_unlock();
+			int err = dev_set_mtu(netdev, hw->mtu);
+
+			if (err)
+				pr_err("dev_set_mtu(%u) failed: %d\n", hw->mtu, err);
 		}
+		rtnl_unlock();
 	}
 	if (adapter->flags & RNPVF_FLAG_PF_UPDATE_VLAN) {
 		adapter->flags &= ~RNPVF_FLAG_PF_UPDATE_VLAN;
@@ -4252,14 +4233,15 @@ int rnpgbevf_setup_tx_resources(struct rnpgbevf_adapter *adapter,
 	struct device *dev = tx_ring->dev;
 	int orig_node = dev_to_node(dev);
 	int numa_node = NUMA_NO_NODE;
-	int size;
+	size_t size;
 
 	size = sizeof(struct rnpgbevf_tx_buffer) * tx_ring->count;
 
 	if (tx_ring->q_vector)
 		numa_node = tx_ring->q_vector->numa_node;
 
-	dbg("%s size:%d count:%d\n", __func__, size, tx_ring->count);
+	netdev_dbg(adapter->netdev, "%s size:%zu count:%d\n",
+		   __func__, size, tx_ring->count);
 	tx_ring->tx_buffer_info = vzalloc_node(size, numa_node);
 	if (!tx_ring->tx_buffer_info)
 		tx_ring->tx_buffer_info = vzalloc(size);
@@ -4284,18 +4266,19 @@ int rnpgbevf_setup_tx_resources(struct rnpgbevf_adapter *adapter,
 	tx_ring->next_to_use = 0;
 	tx_ring->next_to_clean = 0;
 
-	DPRINTK(IFUP, INFO,
-		"%d TxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%pad) node:%d\n",
-		tx_ring->queue_index, tx_ring->rnpgbevf_queue_idx,
-		tx_ring->q_vector->v_idx, tx_ring->count, tx_ring->desc,
-		&tx_ring->dma, numa_node);
+	netdev_dbg(adapter->netdev,
+		   "%d TxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%llx) node:%d\n",
+		   tx_ring->queue_index, tx_ring->rnpgbevf_queue_idx,
+		   tx_ring->q_vector->v_idx, tx_ring->count, tx_ring->desc,
+		   (u64)tx_ring->dma, numa_node);
 	return 0;
 
 err:
-	rnpgbevf_err("%s [SetupTxResources] ERROR: #%d TxRing:%d, vector:%d ItemCounts:%d\n",
-		     tx_ring->netdev->name, tx_ring->queue_index,
-		     tx_ring->rnpgbevf_queue_idx, tx_ring->q_vector->v_idx,
-		     tx_ring->count);
+	netdev_err(adapter->netdev,
+		   "%s [SetupTxResources] ERROR: #%d TxRing:%d, vector:%d ItemCounts:%d\n",
+		   tx_ring->netdev->name, tx_ring->queue_index,
+		   tx_ring->rnpgbevf_queue_idx, tx_ring->q_vector->v_idx,
+		   tx_ring->count);
 	vfree(tx_ring->tx_buffer_info);
 err_buffer:
 	tx_ring->tx_buffer_info = NULL;
@@ -4317,15 +4300,17 @@ static int rnpgbevf_setup_all_tx_resources(struct rnpgbevf_adapter *adapter)
 {
 	int i, err = 0;
 
-	dbg("adapter->num_tx_queues:%d, adapter->tx_ring[0]:%p\n",
-	    adapter->num_tx_queues, adapter->tx_ring[0]);
+	dev_dbg(&adapter->pdev->dev,
+		"adapter->num_tx_queues:%d, adapter->tx_ring[0]:%p\n",
+		adapter->num_tx_queues, adapter->tx_ring[0]);
 
 	for (i = 0; i < adapter->num_tx_queues; i++) {
 		BUG_ON(!adapter->tx_ring[i]);
 		err = rnpgbevf_setup_tx_resources(adapter, adapter->tx_ring[i]);
 		if (!err)
 			continue;
-		hw_dbg(&adapter->hw, "Allocation for Tx Queue %u failed\n", i);
+		dev_err(&adapter->pdev->dev,
+			"Allocation for Tx Queue %u failed\n", i);
 		goto err_setup_tx;
 	}
 
@@ -4351,7 +4336,7 @@ int rnpgbevf_setup_rx_resources(struct rnpgbevf_adapter *adapter,
 	struct device *dev = rx_ring->dev;
 	int orig_node = dev_to_node(dev);
 	int numa_node = -1;
-	int size;
+	size_t size;
 
 	BUG_ON(!rx_ring);
 
@@ -4384,18 +4369,18 @@ int rnpgbevf_setup_rx_resources(struct rnpgbevf_adapter *adapter,
 	rx_ring->next_to_clean = 0;
 	rx_ring->next_to_use = 0;
 
-	DPRINTK(IFUP, INFO,
-		"%d RxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%pad) node:%d\n",
+	dev_dbg(dev,
+		"%d RxRing:%d, vector:%d ItemCounts:%d desc:%p(0x%llx) node:%d\n",
 		rx_ring->queue_index, rx_ring->rnpgbevf_queue_idx,
 		rx_ring->q_vector->v_idx, rx_ring->count, rx_ring->desc,
-		&rx_ring->dma, numa_node);
+		(u64)rx_ring->dma, numa_node);
 
 	return 0;
 alloc_failed:
-	rnpgbevf_err("%s [SetupTxResources] ERROR: #%d RxRing:%d, vector:%d ItemCounts:%d\n",
-		     rx_ring->netdev->name, rx_ring->queue_index,
-		     rx_ring->rnpgbevf_queue_idx, rx_ring->q_vector->v_idx,
-		     rx_ring->count);
+	netdev_err(adapter->netdev,
+		   "[SetupTxResources] ERROR: #%d RxRing:%d, vector:%d ItemCounts:%d\n",
+		   rx_ring->queue_index, rx_ring->rnpgbevf_queue_idx,
+		   rx_ring->q_vector->v_idx, rx_ring->count);
 	vfree(rx_ring->tx_buffer_info);
 alloc_buffer:
 	rx_ring->tx_buffer_info = NULL;
@@ -4424,7 +4409,7 @@ static int rnpgbevf_setup_all_rx_resources(struct rnpgbevf_adapter *adapter)
 		err = rnpgbevf_setup_rx_resources(adapter, adapter->rx_ring[i]);
 		if (!err)
 			continue;
-		hw_dbg(&adapter->hw, "Allocation for Rx Queue %u failed\n", i);
+		dev_err(&adapter->pdev->dev, "Allocation for Rx Queue %u failed\n", i);
 		goto err_setup_rx;
 	}
 
@@ -4491,13 +4476,14 @@ static int rnpgbevf_change_mtu(struct net_device *netdev, int new_mtu)
 	struct rnpgbevf_hw *hw = &adapter->hw;
 
 	if (new_mtu > hw->mtu) {
-		dev_info(&adapter->pdev->dev,
-			 "PF limit vf mtu setup too large %d\n", hw->mtu);
+		netdev_info(netdev,
+			    "PF limit vf mtu setup too large %d\n",
+			    hw->mtu);
 		return -EINVAL;
 
 	} else {
-		hw_dbg(&adapter->hw, "changing MTU from %d to %d\n",
-		       netdev->mtu, new_mtu);
+		netdev_dbg(netdev, "changing MTU from %d to %d\n",
+			   netdev->mtu, new_mtu);
 		/* must set new MTU before calling down or up */
 		netdev->mtu = new_mtu;
 	}
@@ -4526,7 +4512,7 @@ int rnpgbevf_open(struct net_device *netdev)
 	struct rnpgbevf_hw *hw = &adapter->hw;
 	int err;
 
-	DPRINTK(IFUP, INFO, "ifup\n");
+	netdev_dbg(netdev, "ifup\n");
 
 	/* A previous failure to open the device because of a lack of
 	 * available MSIX vector resources may have reset the number
@@ -4616,7 +4602,7 @@ int rnpgbevf_close(struct net_device *netdev)
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 
-	DPRINTK(IFDOWN, INFO, "ifdown\n");
+	netdev_dbg(netdev, "ifdown\n");
 
 	rnpgbevf_down(adapter);
 	rnpgbevf_free_irq(adapter);
@@ -4634,12 +4620,12 @@ static void rnpgbevf_tx_ctxtdesc(struct rnpgbevf_ring *tx_ring,
 				 int ignore_vlan,
 				 u16 type_tucmd, bool crc_pad)
 {
-	struct rnp_tx_ctx_desc *context_desc;
-	u16 i = tx_ring->next_to_use;
 	struct rnpgbevf_adapter *adapter = RING2ADAPT(tx_ring);
 	struct rnpgbevf_hw *hw = &adapter->hw;
+	struct rnp_tx_ctx_desc *context_desc;
 	struct rnp_mbx_info *mbx = &hw->mbx;
 	u8 vfnum = VFNUM(mbx, hw->vfnum);
+	u16 i = tx_ring->next_to_use;
 
 	context_desc = RNPVF_TX_CTXTDESC(tx_ring, i);
 
@@ -4664,14 +4650,18 @@ static void rnpgbevf_tx_ctxtdesc(struct rnpgbevf_ring *tx_ring,
 	context_desc->tunnel_hdr_len = tunnel_hdr_len;
 	context_desc->rev = 0;
 	context_desc->cmd = cpu_to_le16(type_tucmd);
-	buf_dump_line("ctx  ", __LINE__, context_desc, sizeof(*context_desc));
+	#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+	print_hex_dump_debug("ctx", DUMP_PREFIX_OFFSET, 16, 4,
+			     context_desc, sizeof(*context_desc),
+			     false);
+	#endif
 }
 
 static int rnpgbevf_tso(struct rnpgbevf_ring *tx_ring,
 			struct rnpgbevf_tx_buffer *first, u8 *hdr_len)
 {
-	struct sk_buff *skb = first->skb;
 	struct net_device *netdev = tx_ring->netdev;
+	struct sk_buff *skb = first->skb;
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
 	union {
 		struct iphdr *v4;
@@ -4683,11 +4673,11 @@ static int rnpgbevf_tso(struct rnpgbevf_ring *tx_ring,
 		struct udphdr *udp;
 		unsigned char *hdr;
 	} l4;
-	u32 paylen, l4_offset;
-	int err;
-	u8 *inner_mac;
 	u16 gso_segs, gso_size;
+	u32 paylen, l4_offset;
 	u16 gso_need_pad;
+	u8 *inner_mac;
+	int err;
 
 	if (skb->ip_summed != CHECKSUM_PARTIAL)
 		return 0;
@@ -4729,7 +4719,6 @@ static int rnpgbevf_tso(struct rnpgbevf_ring *tx_ring,
 		} else {
 			first->cmd_flags |= RNPGBE_TXD_TUNNEL_NVGRE;
 		}
-		dbg("set outer l4.udp to 0\n");
 
 		/* reset pointers to inner headers */
 		ip.hdr = skb_inner_network_header(skb);
@@ -4752,29 +4741,21 @@ static int rnpgbevf_tso(struct rnpgbevf_ring *tx_ring,
 	l4_offset = l4.hdr - skb->data;
 
 	paylen = skb->len - l4_offset;
-	dbg("before l4 checksum is %x\n", l4.tcp->check);
 
 	if (skb->csum_offset == offsetof(struct tcphdr, check)) {
-		dbg("tcp before l4 checksum is %x\n", l4.tcp->check);
 		first->cmd_flags |= RNPGBE_TXD_L4_TYPE_TCP;
 		/* compute length of segmentation header */
 		*hdr_len = (l4.tcp->doff * 4) + l4_offset;
 		csum_replace_by_diff(&l4.tcp->check,
 				     (__force __wsum)htonl(paylen));
-		dbg("tcp l4 checksum is %x\n", l4.tcp->check);
 		l4.tcp->psh = 0;
 	} else {
-		dbg("paylen is %x\n", paylen);
 		first->cmd_flags |= RNPGBE_TXD_L4_TYPE_UDP;
 		/* compute length of segmentation header */
-		dbg("udp before l4 checksum is %x\n", l4.udp->check);
 		*hdr_len = sizeof(*l4.udp) + l4_offset;
 		csum_replace_by_diff(&l4.udp->check,
 				     (__force __wsum)htonl(paylen));
-		dbg("udp l4 checksum is %x\n", l4.udp->check);
 	}
-
-	dbg("l4 checksum is %x\n", l4.tcp->check);
 
 	first->mac_ip_len = l4.hdr - ip.hdr;
 	first->mac_ip_len |= (ip.hdr - inner_mac) << 9;
@@ -4809,10 +4790,10 @@ static int rnpgbevf_tx_csum(struct rnpgbevf_ring *tx_ring,
 			    struct rnpgbevf_tx_buffer *first)
 {
 	struct sk_buff *skb = first->skb;
+	u8 *inner_mac;
 	u8 l4_proto = 0;
-	u8 ip_len = 0;
 	u8 mac_len = 0;
-	u8 *inner_mac = skb->data;
+	u8 ip_len = 0;
 	u8 *exthdr;
 	__be16 frag_off;
 	union {
@@ -4880,12 +4861,9 @@ static int rnpgbevf_tx_csum(struct rnpgbevf_ring *tx_ring,
 		inner_mac = skb_inner_mac_header(skb);
 		first->tunnel_hdr_len = inner_mac - skb->data;
 		first->ctx_flag = true;
-		dbg("tunnel length is %d\n", first->tunnel_hdr_len);
 	}
 
 	mac_len = (ip.hdr - inner_mac);
-	dbg("inner checksum needed %d", skb_checksum_start_offset(skb));
-	dbg("skb->encapsulation %d\n", skb->encapsulation);
 	ip_len = (l4.hdr - ip.hdr);
 	if (ip.v4->version == 4) {
 		l4_proto = ip.v4->protocol;
@@ -4922,8 +4900,6 @@ static int rnpgbevf_tx_csum(struct rnpgbevf_ring *tx_ring,
 		first->ctx_flag = false;
 	}
 
-	dbg("mac length is %d\n", mac_len);
-	dbg("ip length is %d\n", ip_len);
 	first->mac_ip_len = (mac_len << 9) | ip_len;
 	return 0;
 }
@@ -4931,16 +4907,16 @@ static int rnpgbevf_tx_csum(struct rnpgbevf_ring *tx_ring,
 static void rnpgbevf_tx_map(struct rnpgbevf_ring *tx_ring,
 			    struct rnpgbevf_tx_buffer *first, const u8 hdr_len)
 {
-	struct sk_buff *skb = first->skb;
 	struct rnpgbevf_tx_buffer *tx_buffer;
+	struct sk_buff *skb = first->skb;
 	struct rnp_tx_desc *tx_desc;
 	skb_frag_t *frag;
 	dma_addr_t dma;
-	unsigned int data_len, size;
-	u16 vlan = first->vlan;
-	u16 cmd = first->cmd_flags;
-	u16 i = tx_ring->next_to_use;
 	u64 fun_id = ((u64)(tx_ring->vfnum) << (32 + 24));
+	unsigned int data_len, size;
+	u16 i = tx_ring->next_to_use;
+	u16 cmd = first->cmd_flags;
+	u16 vlan = first->vlan;
 
 	tx_desc = RNPVF_TX_DESC(tx_ring, i);
 	tx_desc->blen = cpu_to_le16(skb->len - hdr_len); /* maybe no-use */
@@ -4970,8 +4946,10 @@ static void rnpgbevf_tx_map(struct rnpgbevf_ring *tx_ring,
 			tx_desc->cmd = cpu_to_le16(cmd);
 			tx_desc->blen = cpu_to_le16(RNPVF_MAX_DATA_PER_TXD);
 			/* ==== desc== */
-			buf_dump_line("tx0  ", __LINE__, tx_desc,
-				      sizeof(*tx_desc));
+			#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+			print_hex_dump_debug("tx0", DUMP_PREFIX_OFFSET, 16, 4,
+					     tx_desc, sizeof(*tx_desc), false);
+			#endif
 			i++;
 			tx_desc++;
 			if (i == tx_ring->count) {
@@ -4985,12 +4963,18 @@ static void rnpgbevf_tx_map(struct rnpgbevf_ring *tx_ring,
 			tx_desc->pkt_addr = cpu_to_le64(dma | fun_id);
 		}
 
-		buf_dump_line("tx1  ", __LINE__, tx_desc, sizeof(*tx_desc));
+		#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+		print_hex_dump_debug("tx1", DUMP_PREFIX_OFFSET, 16, 4,
+				     tx_desc, sizeof(*tx_desc), false);
+		#endif
 		if (likely(!data_len))
 			break;
 		tx_desc->cmd = cpu_to_le16(cmd);
 		tx_desc->blen = cpu_to_le16(size);
-		buf_dump_line("tx2  ", __LINE__, tx_desc, sizeof(*tx_desc));
+		#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+		print_hex_dump_debug("tx2", DUMP_PREFIX_OFFSET, 16, 4,
+				     tx_desc, sizeof(*tx_desc), false);
+		#endif
 
 		/* ==== frag== */
 		i++;
@@ -5016,7 +5000,10 @@ static void rnpgbevf_tx_map(struct rnpgbevf_ring *tx_ring,
 	tx_desc->cmd =
 		cpu_to_le16(cmd | RNPGBE_TXD_CMD_EOP | RNPGBE_TXD_CMD_RS);
 	tx_desc->blen = cpu_to_le16(size);
-	buf_dump_line("tx3  ", __LINE__, tx_desc, sizeof(*tx_desc));
+	#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+	print_hex_dump_debug("tx3", DUMP_PREFIX_OFFSET, 16, 4,
+			     tx_desc, sizeof(*tx_desc), false);
+	#endif
 	netdev_tx_sent_queue(txring_txq(tx_ring), first->bytecount);
 
 	/* set the timestamp */
@@ -5035,7 +5022,10 @@ static void rnpgbevf_tx_map(struct rnpgbevf_ring *tx_ring,
 	/* set next_to_watch value indicating a packet is present */
 	first->next_to_watch = tx_desc;
 
-	buf_dump_line("tx4  ", __LINE__, tx_desc, sizeof(*tx_desc));
+	#ifdef CONFIG_RNPGBEVF_TX_DEBUG
+	print_hex_dump_debug("tx4", DUMP_PREFIX_OFFSET, 16, 4,
+			     tx_desc, sizeof(*tx_desc), false);
+	#endif
 	i++;
 	if (i == tx_ring->count)
 		i = 0;
@@ -5067,7 +5057,6 @@ static int __rnpgbevf_maybe_stop_tx(struct rnpgbevf_ring *tx_ring, int size)
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(tx_ring->netdev);
 
-	dbg("stop subqueue\n");
 	netif_stop_subqueue(tx_ring->netdev, tx_ring->queue_index);
 	/* Herbert's original patch had:
 	 *  smp_mb__after_netif_stop_queue();
@@ -5108,28 +5097,24 @@ static int rnpgbevf_maybe_stop_tx(struct rnpgbevf_ring *tx_ring, int size)
 static void rnpgbevf_force_src_mac(struct sk_buff *skb,
 				   struct net_device *netdev)
 {
-	u8 *data = skb->data;
-	bool ret = false;
 	struct netdev_hw_addr *ha;
+	u8 *data = skb->data;
 
 	/* force all src mac to myself */
 	if (is_multicast_ether_addr(data)) {
 		if (memcmp(data + netdev->addr_len, netdev->dev_addr,
 			   netdev->addr_len) == 0) {
-			ret = true;
 			goto DONE;
 		}
 		netdev_for_each_uc_addr(ha, netdev) {
 			if (memcmp(data + netdev->addr_len, ha->addr,
 				   netdev->addr_len) == 0) {
-				ret = true;
 				goto DONE;
 			}
 		}
 		/* if not src mac, force to src mac */
-		if (!ret)
-			memcpy(data + netdev->addr_len, netdev->dev_addr,
-			       netdev->addr_len);
+		memcpy(data + netdev->addr_len, netdev->dev_addr,
+		       netdev->addr_len);
 	}
 DONE:
 	return;
@@ -5140,23 +5125,16 @@ static netdev_tx_t rnpgbevf_xmit_frame_ring(struct sk_buff *skb,
 					    struct rnpgbevf_ring *tx_ring,
 					    bool tx_padding)
 {
-	struct rnpgbevf_tx_buffer *first;
-	int tso;
-	u16 cmd = RNPGBE_TXD_CMD_RS;
-	u16 vlan = 0;
-	unsigned short f;
 	u16 count = TXD_USE_COUNT(skb_headlen(skb));
+	struct rnpgbevf_tx_buffer *first;
+	u16 cmd = RNPGBE_TXD_CMD_RS;
 	__be16 protocol = skb->protocol;
-	u8 hdr_len = 0;
 	int ignore_vlan = 0;
+	unsigned short f;
+	u8 hdr_len = 0;
+	u16 vlan = 0;
+	int tso;
 
-	dbg("=== begin ====\n");
-
-	rnpgbevf_skb_dump(skb, true);
-
-	dbg("skb:%p, skb->len:%d  headlen:%d, data_len:%d, tx_ring->next_to_use:%d count:%d\n",
-	    skb, skb->len, skb_headlen(skb), skb->data_len,
-	    tx_ring->next_to_use, tx_ring->count);
 	/*
 	 * need: 1 descriptor per page * PAGE_SIZE/RNPVF_MAX_DATA_PER_TXD,
 	 *       + 1 desc for skb_headlen/RNPVF_MAX_DATA_PER_TXD,
@@ -5168,14 +5146,12 @@ static netdev_tx_t rnpgbevf_xmit_frame_ring(struct sk_buff *skb,
 		skb_frag_t *frag_temp = &skb_shinfo(skb)->frags[f];
 
 		count += TXD_USE_COUNT(skb_frag_size(frag_temp));
-		dbg(" #%d frag: size:%d\n", f, skb_shinfo(skb)->frags[f].size);
 	}
 
 	if (rnpgbevf_maybe_stop_tx(tx_ring, count + 3)) {
 		tx_ring->tx_stats.tx_busy++;
 		return NETDEV_TX_BUSY;
 	}
-	dbg("xx %p\n", tx_ring->tx_buffer_info);
 
 	/* patch force send src mac to this netdev->mac */
 	if (!(tx_ring->ring_flags & RNPVF_RING_VEB_MULTI_FIX))
@@ -5197,11 +5173,11 @@ static netdev_tx_t rnpgbevf_xmit_frame_ring(struct sk_buff *skb,
 	/* if we have a HW VLAN tag being added default to the HW one */
 	if (adapter->flags & RNPVF_FLAG_PF_SET_VLAN) {
 		/* in this mode , driver insert vlan */
-		//vlan |= adapter->vf_vlan;
-		//cmd |= RNPGBE_TXD_VLAN_VALID | RNPGBE_TXD_VLAN_CTRL_INSERT_VLAN;
-		// add a vlan, and set ignore valid
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), adapter->vf_vlan);
 		skb = __vlan_hwaccel_push_inside(skb);
+		first->skb = skb;
+		if (unlikely(!skb))
+			goto out_drop;
 		vlan = adapter->vf_vlan;
 		cmd |= RNPGBE_TXD_VLAN_VALID | RNPGBE_TXD_VLAN_CTRL_NOP;
 		ignore_vlan = 1;
@@ -5254,7 +5230,6 @@ static netdev_tx_t rnpgbevf_xmit_frame_ring(struct sk_buff *skb,
 	rnpgbevf_tx_map(tx_ring, first, hdr_len);
 	rnpgbevf_maybe_stop_tx(tx_ring, DESC_NEEDED);
 
-	dbg("=== end ====\n\n\n\n");
 	return NETDEV_TX_OK;
 
 out_drop:
@@ -5338,7 +5313,6 @@ static int rnpgbevf_xmit_frame(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	tx_ring = adapter->tx_ring[skb->queue_mapping];
-	dbg("xmi:queue_mapping:%d ring:%p\n", skb->queue_mapping, tx_ring);
 	return rnpgbevf_xmit_frame_ring(skb, adapter, tx_ring, tx_padding);
 }
 
@@ -5368,7 +5342,7 @@ static int rnpgbevf_set_mac(struct net_device *netdev, void *p)
 		dev_err(&adapter->pdev->dev, "pf not allowed reset mac\n");
 		return -EADDRNOTAVAIL;
 	}
-	ether_addr_copy(netdev->dev_addr, addr->sa_data);
+	eth_hw_addr_set(netdev, addr->sa_data);
 	memcpy(hw->mac.addr, addr->sa_data, netdev->addr_len);
 	rnpgbevf_configure_veb(adapter);
 
@@ -5377,8 +5351,8 @@ static int rnpgbevf_set_mac(struct net_device *netdev, void *p)
 
 void remove_mbx_irq(struct rnpgbevf_adapter *adapter)
 {
-	u32 msgbuf[2];
 	struct rnpgbevf_hw *hw = &adapter->hw;
+	u32 msgbuf[2];
 
 	spin_lock_bh(&adapter->mbx_lock);
 	set_bit(__RNPVF_MBX_POLLING, &adapter->state);
@@ -5403,8 +5377,8 @@ void remove_mbx_irq(struct rnpgbevf_adapter *adapter)
 static void rnp_get_link_status(struct rnpgbevf_adapter *adapter)
 {
 	struct rnpgbevf_hw *hw = &adapter->hw;
-	u32 msgbuf[3];
 	s32 ret_val = -1;
+	u32 msgbuf[3];
 
 	spin_lock_bh(&adapter->mbx_lock);
 	set_bit(__RNPVF_MBX_POLLING, &adapter->state);
@@ -5430,8 +5404,8 @@ static void rnp_get_link_status(struct rnpgbevf_adapter *adapter)
 
 int register_mbx_irq(struct rnpgbevf_adapter *adapter)
 {
-	struct rnpgbevf_hw *hw = &adapter->hw;
 	struct net_device *netdev = adapter->netdev;
+	struct rnpgbevf_hw *hw = &adapter->hw;
 	int err = 0;
 
 	/* for mbx:vector0 */
@@ -5491,7 +5465,7 @@ static int rnpgbevf_resume(struct pci_dev *pdev)
 {
 	struct rnpgbevf_adapter *adapter = pci_get_drvdata(pdev);
 	struct net_device *netdev = adapter->netdev;
-	u32 err;
+	int err;
 
 	pci_set_power_state(pdev, PCI_D0);
 	pci_restore_state(pdev);
@@ -5541,9 +5515,9 @@ static void rnpgbevf_get_stats64(struct net_device *netdev,
 				 struct rtnl_link_stats64 *stats)
 {
 	struct rnpgbevf_adapter *adapter = netdev_priv(netdev);
-	int i;
-	u64 ring_csum_err = 0;
 	u64 ring_csum_good = 0;
+	u64 ring_csum_err = 0;
+	int i;
 
 	rcu_read_lock();
 	for (i = 0; i < adapter->num_rx_queues; i++) {
@@ -5676,11 +5650,12 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 				const struct rnpgbevf_info *ii,
 				struct rnpgbevf_adapter **padapter)
 {
-	int err = 0;
 	struct rnpgbevf_adapter *adapter = NULL;
+	unsigned int queues = MAX_TX_QUEUES;
 	struct net_device *netdev;
 	struct rnpgbevf_hw *hw;
-	unsigned int queues = MAX_TX_QUEUES;
+	int err = 0;
+	struct device *dev = &pdev->dev;
 	static int pf0_cards_found;
 	static int pf1_cards_found;
 	static int pf2_cards_found;
@@ -5697,8 +5672,6 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 	adapter = netdev_priv(netdev);
 	adapter->netdev = netdev;
 	adapter->pdev = pdev;
-	/* setup some status */
-	adapter->status |= GET_VFNUM_FROM_BAR0;
 
 	if (padapter)
 		*padapter = adapter;
@@ -5708,7 +5681,17 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 	hw->back = adapter;
 	hw->pdev = pdev;
 	hw->board_type = ii->board_type;
-	adapter->msg_enable = netif_msg_init(debug, NETIF_MSG_DRV);
+	adapter->msg_enable = netif_msg_init(debug, NETIF_MSG_DRV
+#ifdef MSG_PROBE_ENABLE
+							    | NETIF_MSG_PROBE
+#endif
+#ifdef MSG_IFUP_ENABLE
+							    | NETIF_MSG_IFUP
+#endif
+#ifdef MSG_IFDOWN_ENABLE
+							    | NETIF_MSG_IFDOWN
+#endif
+	);
 
 	switch (ii->mac) {
 	case rnp_mac_2port_10G:
@@ -5767,6 +5750,8 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 			if (pf3_cards_found == 1000)
 				pf3_cards_found = 0;
 			break;
+		default:
+			break;
 		}
 		snprintf(adapter->name, sizeof(netdev->name), "%s%d%d",
 			 rnpgbevf_driver_name, (hw->vfnum & 0x60) >> 5,
@@ -5814,6 +5799,8 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 			if (pf3_cards_found == 1000)
 				pf3_cards_found = 0;
 			break;
+		default:
+			break;
 		}
 		snprintf(adapter->name, sizeof(netdev->name), "%s%d%d",
 			 rnpgbevf_driver_name, (hw->vfnum & 0x60) >> 5,
@@ -5822,17 +5809,17 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 		adapter->irq_mode = irq_mode_msix;
 		break;
 	default:
-		pr_debug("card type error\n");
+		dev_err(dev, "card type error\n");
 		goto err_ioremap;
 
 		break;
 	}
 
-	pr_info("%s %s: vfnum:0x%x\n", adapter->name, pci_name(pdev),
-		hw->vfnum);
+	dev_info(dev, "%s %s: vfnum:0x%x\n",
+		 adapter->name, pci_name(pdev), hw->vfnum);
 
 	rnpgbevf_assign_netdev_ops(netdev);
-	strscpy(netdev->name, adapter->name, sizeof(netdev->name) - 1);
+	strscpy(netdev->name, adapter->name, sizeof(netdev->name));
 
 	/* Setup hw api */
 	memcpy(&hw->mac.ops, ii->mac_ops, sizeof(hw->mac.ops));
@@ -5948,14 +5935,13 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 		goto err_register;
 
 	if (fix_eth_name) {
-		strscpy(netdev->name, adapter->name, sizeof(netdev->name) - 1);
+		strscpy(netdev->name, adapter->name, sizeof(netdev->name));
 	} else {
 		strscpy(netdev->name, pci_name(pdev), sizeof(netdev->name));
 		strscpy(netdev->name, "eth%d", sizeof(netdev->name));
 	}
 	err = register_netdev(netdev);
 	if (err) {
-		rnpgbevf_err("register_netdev failed!\n");
 		dev_err(&pdev->dev,
 			"%s %s: vfnum:0x%x. register_netdev failed!\n",
 			adapter->name, pci_name(pdev), hw->vfnum);
@@ -5968,9 +5954,8 @@ static int rnpgbevf_add_adpater(struct pci_dev *pdev,
 	rnpgbevf_sysfs_init(netdev);
 
 	/* print the MAC address */
-	hw_dbg(hw, "%pM\n", netdev->dev_addr);
-
-	hw_dbg(hw, "Mucse(R) n10 Virtual Function\n");
+	dev_dbg(dev, "%pM\n", netdev->dev_addr);
+	dev_dbg(dev, "Mucse(R) n10 Virtual Function\n");
 
 	return 0;
 err_register:
@@ -5987,11 +5972,12 @@ err_ioremap:
 static int rnpgbevf_rm_adpater(struct rnpgbevf_adapter *adapter)
 {
 	struct net_device *netdev;
+	struct device *dev = &adapter->pdev->dev;
 
 	if (!adapter)
 		return -EINVAL;
 
-	rnpgbevf_info("= remove adapter:%s =\n", adapter->name);
+	dev_dbg(dev, "= remove adapter:%s =\n", adapter->name);
 	netdev = adapter->netdev;
 
 	if (netdev) {
@@ -6000,14 +5986,14 @@ static int rnpgbevf_rm_adpater(struct rnpgbevf_adapter *adapter)
 	}
 
 	set_bit(__RNPVF_REMOVE, &adapter->state);
-	// wait watchdog out ?
+	// wait watchdog out
 	do {
 		usleep_range(1000, 2000);
 
 	} while (adapter->flags & RNPVF_FLAG_IN_WATCHDOG_TASK);
 
 	cancel_work_sync(&adapter->watchdog_task);
-	del_timer_sync(&adapter->watchdog_timer);
+	timer_delete_sync(&adapter->watchdog_timer);
 
 	if (netdev) {
 		if (netdev->reg_state == NETREG_REGISTERED)
@@ -6020,7 +6006,7 @@ static int rnpgbevf_rm_adpater(struct rnpgbevf_adapter *adapter)
 
 	free_netdev(netdev);
 
-	rnpgbevf_info("remove %s  complete\n", adapter->name);
+	dev_dbg(dev, "remove %s  complete\n", adapter->name);
 
 	return 0;
 }
@@ -6038,8 +6024,8 @@ static int rnpgbevf_rm_adpater(struct rnpgbevf_adapter *adapter)
  **/
 static int rnpgbevf_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
-	struct rnpgbevf_adapter *adapter = NULL;
 	const struct rnpgbevf_info *ii = rnpgbevf_info_tbl[ent->driver_data];
+	struct rnpgbevf_adapter *adapter = NULL;
 	int err;
 
 	err = pci_enable_device_mem(pdev);

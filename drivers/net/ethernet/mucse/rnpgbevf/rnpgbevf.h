@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2022 - 2025 Mucse Corporation. */
+/* Copyright(c) 2022 - 2026 Mucse Corporation. */
 
 #ifndef _RNPGBEVF_H_
 #define _RNPGBEVF_H_
@@ -19,19 +19,19 @@
 
 #define RNPVF_RX_DMA_ATTR (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
 
+extern const struct rnpgbevf_info rnp_n500_vf_info;
+extern const struct rnpgbevf_info rnp_n210_vf_info;
+
 #if defined(CONFIG_MGBEVF_OPTM_WITH_LPAGE) && !defined(OPTM_WITH_LPAGE)
 #define OPTM_WITH_LPAGE
 #endif
 
 #if (PAGE_SIZE < 8192)
-/* if page_size is 4k, no need use this */
+/* error */
 #ifdef OPTM_WITH_LPAGE
 #undef OPTM_WITH_LPAGE
 #endif
 #endif
-
-extern const struct rnpgbevf_info rnp_n500_vf_info;
-extern const struct rnpgbevf_info rnp_n210_vf_info;
 
 struct rnpgbevf_queue_stats {
 	u64 packets;
@@ -131,7 +131,7 @@ enum rnpgbevf_ring_state_t {
 	__RNPVF_TX_XPS_INIT_DONE,
 	__RNPVF_TX_DETECT_HANG,
 	__RNPVF_HANG_CHECK_ARMED,
-	//__RNPGBE_RX_RSC_ENABLED,
+	/* __RNPGBE_RX_RSC_ENABLED, */
 	__RNPVF_RX_CSUM_UDP_ZERO_ERR,
 	__RNPVF_RX_FCOE,
 };
@@ -173,7 +173,7 @@ struct rnpgbevf_ring {
 #define RNPVF_RING_SKIP_TX_START ((u32)(1 << 3))
 #define RNPVF_RING_NO_TUNNEL_SUPPORT ((u32)(1 << 4))
 #define RNPVF_RING_SIZE_CHANGE_FIX ((u32)(1 << 5))
-#define RNPVF_RING_SCATER_SETUP ((u32)(1 << 6))
+#define RNPVF_RING_SCATTER_SETUP ((u32)(1 << 6))
 #define RNPVF_RING_STAGS_SUPPORT ((u32)(1 << 7))
 #define RNPVF_RING_DOUBLE_VLAN_SUPPORT ((u32)(1 << 8))
 #define RNPVF_RING_VEB_MULTI_FIX ((u32)(1 << 9))
@@ -487,14 +487,13 @@ struct rnpgbevf_hw {
 enum irq_mode_enum {
 	irq_mode_msix,
 	irq_mode_msi,
-	irq_mode_legency,
+	irq_mode_legacy,
 };
 
 /* board specific private data structure */
 struct rnpgbevf_adapter {
 	unsigned long active_vlans[BITS_TO_LONGS(VLAN_N_VID)];
 
-#define GET_VFNUM_FROM_BAR0 BIT(0)
 	u16 status;
 	u16 vf_vlan;
 	struct timer_list watchdog_timer;
@@ -581,6 +580,7 @@ struct rnpgbevf_adapter {
 #define RNPVF_PRIV_FLAG_PADDING_DEBUG BIT(1)
 #define RNPVF_PRIV_FLAG_FCS_ON BIT(2)
 #define RNPVF_PRIV_FLAG_TX_PADDING BIT(3)
+#define RNPVF_PRIV_FLAG_VERBOSE_STATISTICS BIT(4)
 	/* OS defined structs */
 	struct net_device *netdev;
 	struct pci_dev *pdev;
@@ -711,5 +711,7 @@ static inline u32 rnpgbevf_tx_desc_unused_hw(struct rnpgbevf_hw *hw,
 }
 
 #define IS_VALID_VID(vid) ((vid) >= 0 && (vid) < 4096)
+
+#include "rnpgbevf_wrap.h"
 
 #endif /* _RNPGBEVF_H_ */
