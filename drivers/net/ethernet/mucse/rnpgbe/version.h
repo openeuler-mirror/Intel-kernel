@@ -3,5 +3,5 @@
 
 #ifndef VERSION_H
 #define VERSION_H
-#define GIT_COMMIT " 1f1f0cb"
+#define GIT_COMMIT " d956d0b"
 #endif /* VERSION_H */

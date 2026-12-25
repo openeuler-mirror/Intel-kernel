@@ -30,11 +30,14 @@ static bool rnpgbe_cache_ring_sriov(struct rnpgbe_adapter *adapter)
  **/
 static bool rnpgbe_cache_ring_rss(struct rnpgbe_adapter *adapter)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
+	struct rnpgbe_dma_info *dma;
 	struct rnpgbe_ring *ring;
+	struct rnpgbe_hw *hw;
 	int ring_step = 1;
 	int i;
+
+	hw = &adapter->hw;
+	dma = &hw->dma;
 
 	/* some ring alloc rules can be added here */
 	for (i = 0; i < adapter->num_rx_queues; i++) {
@@ -170,9 +173,9 @@ static bool rnpgbe_set_rss_queues(struct rnpgbe_adapter *adapter)
 		min_t(int, rss_i, adapter->max_ring_pair_counts);
 	adapter->num_rx_queues = adapter->num_tx_queues;
 
-	rnpgbe_dbg("[%s] limit:%d indices:%d queues:%d\n", adapter->name,
+	netdev_dbg(adapter->netdev,
+		   "limit:%d indices:%d queues:%d\n",
 		   f->limit, f->indices, adapter->num_tx_queues);
-
 	return true;
 }
 
@@ -206,8 +209,9 @@ static int rnpgbe_acquire_msix_vectors(struct rnpgbe_adapter *adapter,
 	err = pci_enable_msix_range(adapter->pdev, adapter->msix_entries,
 				    vectors, vectors);
 	if (err < 0) {
-		rnpgbe_err("pci_enable_msix failed: req:%d err:%d\n", vectors,
-			   err);
+		dev_err(ADAPTER_TO_DEV(adapter),
+			"pci_enable_msix failed: req:%d err:%d\n",
+			vectors, err);
 		kfree(adapter->msix_entries);
 		adapter->msix_entries = NULL;
 		return -EINVAL;
@@ -275,24 +279,30 @@ static int rnpgbe_alloc_q_vector(struct rnpgbe_adapter *adapter,
 				 int eth_queue_idx, int v_idx, int r_idx,
 				 int r_count, int step)
 {
-	struct rnpgbe_hw *hw = &adapter->hw;
-	struct rnpgbe_dma_info *dma = &hw->dma;
 	int rxr_idx = r_idx, txr_idx = r_idx;
 	struct rnpgbe_q_vector *q_vector;
 	int txr_count, rxr_count, idx;
+	struct rnpgbe_dma_info *dma;
 	struct rnpgbe_ring *ring;
 	int node = NUMA_NO_NODE;
-	int ring_count, size;
-	int cpu_offset = 0;
+	int ring_count;
+	size_t size;
+	struct rnpgbe_hw *hw;
+	struct device *dev;
+	int queue_index;
+	int orig_node;
 	int cpu = -1;
-	struct device *dev = &adapter->pdev->dev;
-	int orig_node = dev_to_node(dev);
-	int queue_index = v_idx - adapter->q_vector_off;
 
-	DPRINTK(PROBE, INFO,
-		"eth_queue_idx:%d v_idx:%d(off:%d) ring:%d ring_cnt:%d, step:%d\n",
-		eth_queue_idx, v_idx, adapter->q_vector_off, r_idx, r_count,
-		step);
+	hw = &adapter->hw;
+	dma = &hw->dma;
+	dev = &adapter->pdev->dev;
+	queue_index = v_idx - adapter->q_vector_off;
+	orig_node = dev_to_node(dev);
+
+	netdev_dbg(adapter->netdev,
+		   "eth_queue_idx:%d v_idx:%d(off:%d) ring:%d ring_cnt:%d, step:%d\n",
+		   eth_queue_idx, v_idx, adapter->q_vector_off, r_idx, r_count,
+		   step);
 
 	txr_count = r_count;
 	rxr_count = r_count;
@@ -310,8 +320,8 @@ static int rnpgbe_alloc_q_vector(struct rnpgbe_adapter *adapter,
 		pr_debug("RNPGBE: q_vector[%d] attached to CPU %d on NUMA node %d\n",
 			 v_idx, cpu, node);
 	} else {
-		pr_warn("RNPGBE: WARNING: No online CPUs on NIC's NUMA node %d!\n",
-			orig_node);
+		pr_debug("RNPGBE: No online CPUs on NIC's NUMA node %d!\n",
+			 orig_node);
 		cpu = -1;
 		node = NUMA_NO_NODE;
 	}
@@ -372,9 +382,9 @@ static int rnpgbe_alloc_q_vector(struct rnpgbe_adapter *adapter,
 		/* update count and index */
 		txr_idx += step;
 
-		rnpgbe_dbg("\t\t%s:vector[%d] <--RNP TxRing:%d, eth_queue:%d\n",
-			   adapter->name, v_idx, ring->rnpgbe_queue_idx,
-			   ring->queue_index);
+		dev_dbg(dev, "\t\t%s:vector[%d] <--RNP TxRing:%d, eth_queue:%d\n",
+			adapter->name, v_idx, ring->rnpgbe_queue_idx,
+			ring->queue_index);
 
 		/* push pointer to next ring */
 		ring++;
@@ -409,9 +419,9 @@ static int rnpgbe_alloc_q_vector(struct rnpgbe_adapter *adapter,
 
 		/* assign ring to adapter */
 		adapter->rx_ring[ring->queue_index] = ring;
-		rnpgbe_dbg("\t\t%s:vector[%d] <--RNP RxRing:%d, eth_queue:%d\n",
-			   adapter->name, v_idx, ring->rnpgbe_queue_idx,
-			   ring->queue_index);
+		dev_dbg(dev, "\t\t%s:vector[%d] <--RNP RxRing:%d, eth_queue:%d\n",
+			adapter->name, v_idx, ring->rnpgbe_queue_idx,
+			ring->queue_index);
 
 		/* update count and index */
 		rxr_idx += step;
@@ -442,8 +452,6 @@ static void rnpgbe_free_q_vector(struct rnpgbe_adapter *adapter, int v_idx)
 {
 	struct rnpgbe_q_vector *q_vector = adapter->q_vector[v_idx];
 	struct rnpgbe_ring *ring;
-
-	rnpgbe_dbg("v_idx:%d\n", v_idx);
 
 	rnpgbe_for_each_ring(ring, q_vector->tx)
 		adapter->tx_ring[ring->queue_index] = NULL;
@@ -483,7 +491,6 @@ static int rnpgbe_alloc_q_vectors(struct rnpgbe_adapter *adapter)
 	int ring_idx = 0;
 
 	if (adapter->flags & RNP_FLAG_SRIOV_ENABLED) {
-		ring_idx = 0;
 		/* only 2 rings when sriov enabled */
 		/* from back */
 		if (hw->feature_flags & RNP_NET_FEATURE_VF_FIXED) {
@@ -501,8 +508,9 @@ static int rnpgbe_alloc_q_vectors(struct rnpgbe_adapter *adapter)
 	adapter->eth_queue_idx = 0;
 	BUG_ON(adapter->num_q_vectors == 0);
 
-	rnpgbe_dbg("r_remaing:%d, ring_step:%d num_q_vectors:%d\n", r_remaing,
-		   ring_step, v_remaing);
+	dev_dbg(ADAPTER_TO_DEV(adapter),
+		"r_remaing:%d, ring_step:%d num_q_vectors:%d\n",
+		r_remaing, ring_step, v_remaing);
 
 	/* can support multi rings in one q_vector */
 	for (; r_remaing > 0 && v_remaing > 0; v_remaing--) {
@@ -581,6 +589,7 @@ static void rnpgbe_reset_interrupt_capability(struct rnpgbe_adapter *adapter)
 static int rnpgbe_set_interrupt_capability(struct rnpgbe_adapter *adapter)
 {
 	int irq_mode_back = adapter->irq_mode;
+	struct device *dev = &adapter->pdev->dev;
 	struct rnpgbe_hw *hw = &adapter->hw;
 	int vector, v_budget, err = 0;
 
@@ -605,11 +614,12 @@ static int rnpgbe_set_interrupt_capability(struct rnpgbe_adapter *adapter)
 		if (!err) {
 			if (adapter->num_other_vectors)
 				adapter->q_vector_off = 1;
-			rnpgbe_dbg("adapter%d alloc vectors: cnt:%d [%d~%d] num_q_vectors:%d\n",
-				   adapter->bd_number, v_budget,
-				   adapter->q_vector_off,
-				   adapter->q_vector_off + v_budget - 1,
-				   adapter->num_q_vectors);
+			dev_dbg(dev,
+				"adapter%d alloc vectors: cnt:%d [%d~%d] num_q_vectors:%d\n",
+				adapter->bd_number, v_budget,
+				adapter->q_vector_off,
+				adapter->q_vector_off + v_budget - 1,
+				adapter->num_q_vectors);
 			adapter->flags |= RNP_FLAG_MSIX_ENABLED;
 
 			goto out;
@@ -618,15 +628,16 @@ static int rnpgbe_set_interrupt_capability(struct rnpgbe_adapter *adapter)
 		if (adapter->flags & RNP_FLAG_MSI_CAPABLE)
 			adapter->irq_mode = irq_mode_msi;
 		kfree(adapter->msix_entries);
-		pr_info("acquire msix failed, try to use msi\n");
+		dev_dbg(dev, "acquire msix failed, try to use msi\n");
 	} else {
-		rnpgbe_dbg("adapter%d not in msix mode\n", adapter->bd_number);
+		dev_dbg(dev, "adapter%d not in msix mode\n", adapter->bd_number);
 	}
 	/* if has msi capability or set irq_mode */
 	if (adapter->irq_mode == irq_mode_msi) {
 		err = pci_enable_msi(adapter->pdev);
 		if (err) {
-			pr_info("Failed to allocate MSI interrupt, falling back to legacy. Error");
+			dev_info(dev,
+				 "Failed to allocate MSI interrupt, falling back to legacy. Error");
 		} else {
 			/* msi mode use only 1 irq */
 			adapter->flags |= RNP_FLAG_MSI_ENABLED;
@@ -646,34 +657,35 @@ static void rnpgbe_print_ring_info(struct rnpgbe_adapter *adapter)
 {
 	struct rnpgbe_q_vector *q_vector;
 	struct rnpgbe_ring *ring;
+	struct device *dev = &adapter->pdev->dev;
 	int i;
 
-	rnpgbe_dbg("tx_queue count %d\n", adapter->num_tx_queues);
-	rnpgbe_dbg("queue-mapping :\n");
+	dev_dbg(dev, "tx_queue count %d\n", adapter->num_tx_queues);
+	dev_dbg(dev, "queue-mapping :\n");
 	for (i = 0; i < adapter->num_tx_queues; i++) {
 		ring = adapter->tx_ring[i];
-		rnpgbe_dbg(" queue %d , physical ring %d\n", i,
-			   ring->rnpgbe_queue_idx);
+		dev_dbg(dev, " queue %d , physical ring %d\n", i,
+			ring->rnpgbe_queue_idx);
 	}
-	rnpgbe_dbg("rx_queue count %d\n", adapter->num_rx_queues);
-	rnpgbe_dbg("queue-mapping :\n");
+	dev_dbg(dev, "rx_queue count %d\n", adapter->num_rx_queues);
+	dev_dbg(dev, "queue-mapping :\n");
 	for (i = 0; i < adapter->num_rx_queues; i++) {
 		ring = adapter->rx_ring[i];
-		rnpgbe_dbg(" queue %d , physical ring %d\n", i,
-			   ring->rnpgbe_queue_idx);
+		dev_dbg(dev, " queue %d , physical ring %d\n",
+			i, ring->rnpgbe_queue_idx);
 	}
-	rnpgbe_dbg("q_vector count %d\n", adapter->num_q_vectors);
-	rnpgbe_dbg("vector-queue mapping:\n");
+	dev_dbg(dev, "q_vector count %d\n", adapter->num_q_vectors);
+	dev_dbg(dev, "vector-queue mapping:\n");
 	for (i = 0; i < adapter->num_q_vectors; i++) {
 		q_vector = adapter->q_vector[i];
-		rnpgbe_dbg("vector %d\n", i);
+		dev_dbg(dev, "vector %d\n", i);
 		rnpgbe_for_each_ring(ring, q_vector->tx) {
-			rnpgbe_dbg(" tx physical ring %d\n",
-				   ring->rnpgbe_queue_idx);
+			dev_dbg(dev, " tx physical ring %d\n",
+				ring->rnpgbe_queue_idx);
 		}
 		rnpgbe_for_each_ring(ring, q_vector->rx) {
-			rnpgbe_dbg(" rx physical ring %d\n",
-				   ring->rnpgbe_queue_idx);
+			dev_dbg(dev, " rx physical ring %d\n",
+				ring->rnpgbe_queue_idx);
 		}
 	}
 }
@@ -706,6 +718,7 @@ static void update_ring_count(struct rnpgbe_adapter *adapter)
 int rnpgbe_init_interrupt_scheme(struct rnpgbe_adapter *adapter)
 {
 	int err;
+	struct device *dev = &adapter->pdev->dev;
 
 	/* Number of supported queues */
 	rnpgbe_set_num_queues(adapter);
@@ -713,7 +726,7 @@ int rnpgbe_init_interrupt_scheme(struct rnpgbe_adapter *adapter)
 	/* Set interrupt mode */
 	err = rnpgbe_set_interrupt_capability(adapter);
 	if (err) {
-		e_dev_err("Unable to get interrupt\n");
+		dev_err(dev, "Unable to get interrupt\n");
 		goto err_set_interrupt;
 	}
 	/* update ring num only init */
@@ -721,15 +734,15 @@ int rnpgbe_init_interrupt_scheme(struct rnpgbe_adapter *adapter)
 
 	err = rnpgbe_alloc_q_vectors(adapter);
 	if (err) {
-		e_dev_err("Unable to allocate memory for queue vectors\n");
+		dev_err(dev, "Unable to allocate memory for queue vectors\n");
 		goto err_alloc_q_vectors;
 	}
 	rnpgbe_cache_ring_register(adapter);
 
-	DPRINTK(PROBE, INFO,
-		"Multiqueue %s: Rx Queue count = %u, Tx Queue count = %u\n\n",
-		(adapter->num_rx_queues > 1) ? "Enabled" : "Disabled",
-		adapter->num_rx_queues, adapter->num_tx_queues);
+	netdev_dbg(adapter->netdev,
+		   "Multiqueue %s: Rx Queue count = %u, Tx Queue count = %u\n\n",
+		   (adapter->num_rx_queues > 1) ? "Enabled" : "Disabled",
+		   adapter->num_rx_queues, adapter->num_tx_queues);
 	rnpgbe_print_ring_info(adapter);
 
 	set_bit(__RNP_DOWN, &adapter->state);
@@ -807,7 +820,6 @@ static void rnpgbe_tx_ctxtdesc(struct rnpgbe_ring *tx_ring,
 			context_desc->inner_vlan_tunnel_len |=
 				cpu_to_le32(VF_VEB_IGNORE_VLAN);
 	}
-	buf_dump_line("ctx  ", __LINE__, context_desc, sizeof(*context_desc));
 }
 
 void rnpgbe_maybe_tx_ctxtdesc(struct rnpgbe_ring *tx_ring,
@@ -874,7 +886,7 @@ int rnpgbe_init_rss_table(struct rnpgbe_adapter *adapter)
 	u32 reta = 0;
 	int i, j;
 
-	for (i = 0, j = 0; i < 8; i++) {
+	for (i = 0; i < 8; i++) {
 		hw->rss_tc_tbl[i] = 0;
 		adapter->rss_tc_tbl[i] = 0;
 	}

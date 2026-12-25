@@ -21,3 +21,4 @@ rnpgbe-objs :=   \
 		rnpgbe_ptp.o
 
 rnpgbe-$(CONFIG_DEBUG_FS) += rnpgbe_debugfs.o
+rnpgbe-objs += rnpgbe_uart.o
