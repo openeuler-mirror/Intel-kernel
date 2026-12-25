@@ -7,8 +7,13 @@
 #include "rnpgbe_type.h"
 #include "rnpgbe_mbx_fw.h"
 
-#define RNP_VFMAILBOX_SIZE 14 /* 16 32 bit words - 64 bytes */
+#define RNP_VFMAILBOX_SIZE 14 /* 14 32 bit words - 56 bytes */
 #define RNP_ERR_MBX -100
+
+/* max MC hash entries a SET_MULTICAST msg can carry: the first 32 bit word
+ * is the msg header, each of the remaining words packs 2 16 bit hash values
+ */
+#define RNP_VF_MBX_MAX_MC_ENTRIES ((RNP_VFMAILBOX_SIZE - 1) * 2)
 #define RNP_VT_MSGTYPE_ACK 0x80000000
 /* Messages below or'd with */
 /* this are the ACK */
@@ -155,7 +160,9 @@ int rnpgbe_mbx_lldp_set(struct rnpgbe_hw *hw, u32 enable);
 int rnpgbe_mbx_lldp_get(struct rnpgbe_hw *hw);
 int rnpgbe_mbx_ifsuspuse(struct rnpgbe_hw *hw, int status);
 int rnpgbe_mbx_ifinsmod(struct rnpgbe_hw *hw, int status);
+int rnpgbe_mbx_ifuart(struct rnpgbe_hw *hw, int status);
 int rnpgbe_mbx_ifforce_control_mac(struct rnpgbe_hw *hw, int status);
+int rnpgbe_mbx_ifjitter_control_phy(struct rnpgbe_hw *hw, int status);
 int rnpgbe_mbx_reg_write(struct rnpgbe_hw *hw, int fw_reg, int value);
 int rnpgbe_mbx_fw_reg_read(struct rnpgbe_hw *hw, int fw_reg);
 

@@ -77,7 +77,7 @@ static inline void rnpgbe_mbx_inc_pf_req(struct rnpgbe_hw *hw,
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
 	u16 req;
-	int reg;
+	u32 reg;
 	u32 v;
 
 	reg = (mbx_id == MBX_CM3CPU) ? PF2CPU_COUNTER(mbx) :
@@ -100,7 +100,7 @@ static inline void rnpgbe_mbx_inc_pf_ack(struct rnpgbe_hw *hw,
 					 enum MBX_ID mbx_id)
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
-	int reg;
+	u32 reg;
 	u16 ack;
 	u32 v;
 
@@ -165,7 +165,7 @@ s32 rnpgbe_check_for_ack(struct rnpgbe_hw *hw, enum MBX_ID mbx_id)
 static s32 rnpgbe_poll_for_msg(struct rnpgbe_hw *hw, enum MBX_ID mbx_id)
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
-	int countdown = mbx->timeout;
+	u32 countdown = mbx->timeout;
 
 	if (!countdown || !mbx->ops.check_for_msg)
 		goto out;
@@ -192,7 +192,7 @@ static s32 rnpgbe_poll_for_ack(struct rnpgbe_hw *hw, enum MBX_ID mbx_id)
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
 	struct device *dev = &hw->pdev->dev;
-	int countdown = mbx->timeout;
+	u32 countdown = mbx->timeout;
 
 	if (!countdown || !mbx->ops.check_for_ack)
 		goto out;
@@ -378,7 +378,8 @@ static s32 rnpgbe_obtain_mbx_lock_pf(struct rnpgbe_hw *hw, enum MBX_ID mbx_id)
 		udelay(100);
 	}
 
-	rnpgbe_err("%s: failed to get:%d lock\n", __func__, mbx_id);
+	dev_err(HW_TO_DEV(hw), "%s: failed to get:%d lock\n",
+		__func__, mbx_id);
 	return -EPERM;
 }
 
@@ -424,8 +425,7 @@ static s32 rnpgbe_write_mbx_pf(struct rnpgbe_hw *hw, u32 *msg, u16 size,
 	/* copy the caller specified message to the mailbox memory buffer */
 	for (i = 0; i < size; i++) {
 		mbx_wr32(hw, DATA_REG + i * 4, msg[i]);
-		rnpgbe_logd(LOG_MBX_OUT, "  w-mbx:0x%x <= 0x%x\n",
-			    DATA_REG + i * 4, msg[i]);
+		dev_dbg(dev, "w-mbx:0x%x <= 0x%x\n", DATA_REG + i * 4, msg[i]);
 	}
 
 	/* flush msg and acks as we are overwriting the message buffer */
@@ -465,7 +465,7 @@ static s32 rnpgbe_read_mbx_pf(struct rnpgbe_hw *hw, u32 *msg, u16 size,
 			      enum MBX_ID mbx_id)
 {
 	struct rnpgbe_mbx_info *mbx = &hw->mbx;
-	s32 ret_val = -EIO;
+	s32 ret_val;
 	u32 CTRL_REG;
 	u32 BUF_REG;
 	u32 i;
@@ -489,8 +489,8 @@ static s32 rnpgbe_read_mbx_pf(struct rnpgbe_hw *hw, u32 *msg, u16 size,
 	/* copy the message from the mailbox memory buffer */
 	for (i = 0; i < size; i++) {
 		msg[i] = mbx_rd32(hw, BUF_REG + 4 * i);
-		rnpgbe_logd(LOG_MBX_IN, "  r-mbx:0x%x => 0x%x\n",
-			    BUF_REG + 4 * i, msg[i]);
+		dev_dbg(HW_TO_DEV(hw), "r-mbx:0x%x => 0x%x\n",
+			BUF_REG + 4 * i, msg[i]);
 	}
 	mbx_wr32(hw, BUF_REG, 0);
 
@@ -580,8 +580,8 @@ static int rnpgbe_mbx_configure_pf(struct rnpgbe_hw *hw, int nr_vec,
 		/* allow CM3CPU to PF MBX IRQ */
 		hw_wr32(hw, CPU_PF_MBOX_MASK(mbx), 0xffff0000);
 
-		rnpgbe_dbg("[%s] mbx-vector:%d\n", __func__, nr_vec);
-
+		dev_dbg(HW_TO_DEV(hw),
+			"[%s] mbx-vector:%d\n", __func__, nr_vec);
 	} else {
 		if (PF_VF_MBOX_MASK_LO(mbx))
 			hw_wr32(hw, PF_VF_MBOX_MASK_LO(mbx),
@@ -624,6 +624,12 @@ s32 rnpgbe_init_mbx_params_pf(struct rnpgbe_hw *hw)
 	mbx->stats.rsts = 0;
 	mbx->size = RNP_VFMAILBOX_SIZE;
 
+	init_completion(&mbx->cookie.comp);
+	spin_lock_init(&mbx->cookie_lock);
+	mbx->cookie_token = 0;
+	mbx->cookie_active = 0;
+	mbx->cookie_done = 0;
+	mbx->cookie_active_valid = false;
 	mutex_init(&mbx->lock);
 	rnpgbe_mbx_reset(hw);
 	return 0;

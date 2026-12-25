@@ -68,8 +68,8 @@ int rnpgbe_set_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbe_hw *hw = &adapter->hw;
-	int ret = 0;
 	u32 new_wol = 0;
+	int ret = 0;
 
 	if (wol->wolopts & ~hw->wol_supported)
 		return -EOPNOTSUPP;
@@ -127,9 +127,9 @@ static struct rnpgbe_reg_test reg_test_n500[] = {
 static bool reg_pattern_test(struct rnpgbe_adapter *adapter, u64 *data, int reg,
 			     u32 mask, u32 write)
 {
-	u32 pat, val, before;
 	static const u32 test_pattern[] = { 0x5A5A5A5A, 0xA5A5A5A5, 0x00000000,
 					    0xFFFFFFFF };
+	u32 pat, val, before;
 
 	for (pat = 0; pat < ARRAY_SIZE(test_pattern); pat++) {
 		before = readl(adapter->hw.hw_addr + reg);
@@ -137,9 +137,9 @@ static bool reg_pattern_test(struct rnpgbe_adapter *adapter, u64 *data, int reg,
 		       (adapter->hw.hw_addr + reg));
 		val = readl(adapter->hw.hw_addr + reg);
 		if (val != (test_pattern[pat] & write & mask)) {
-			e_err(drv,
-			      "pattern test reg %04X failed: got 0x%08X expected 0x%08X\n",
-			      reg, val, (test_pattern[pat] & write & mask));
+			netdev_err(adapter->netdev,
+				   "pattern test reg %04X failed: got 0x%08X expected 0x%08X\n",
+				   reg, val, (test_pattern[pat] & write & mask));
 			*data = reg;
 			writel(before, adapter->hw.hw_addr + reg);
 			return 1;
@@ -158,9 +158,9 @@ static bool reg_set_and_check(struct rnpgbe_adapter *adapter, u64 *data,
 	writel((write & mask), (adapter->hw.hw_addr + reg));
 	val = readl(adapter->hw.hw_addr + reg);
 	if ((write & mask) != (val & mask)) {
-		e_err(drv,
-		      "set/check reg %04X test failed: got 0x%08X expected 0x%08X\n",
-		      reg, (val & mask), (write & mask));
+		netdev_err(adapter->netdev,
+			   "set/check reg %04X test failed: got 0x%08X expected 0x%08X\n",
+			   reg, (val & mask), (write & mask));
 		*data = reg;
 		writel(before, (adapter->hw.hw_addr + reg));
 		return 1;
@@ -171,12 +171,13 @@ static bool reg_set_and_check(struct rnpgbe_adapter *adapter, u64 *data,
 
 static bool rnpgbe_reg_test(struct rnpgbe_adapter *adapter, u64 *data)
 {
-	struct rnpgbe_reg_test *test;
 	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_reg_test *test;
 	u32 i;
 
 	if (RNP_REMOVED(hw->hw_addr)) {
-		e_err(drv, "Adapter removed - register test blocked\n");
+		netdev_err(adapter->netdev,
+			   "Adapter removed - register test blocked\n");
 		*data = 1;
 		return true;
 	}
@@ -233,8 +234,8 @@ static bool rnpgbe_reg_test(struct rnpgbe_adapter *adapter, u64 *data)
 static int rnpgbe_link_test(struct rnpgbe_adapter *adapter, u64 *data)
 {
 	struct rnpgbe_hw *hw = &adapter->hw;
-	bool link_up;
 	u32 link_speed = 0;
+	bool link_up;
 	bool duplex;
 	*data = 0;
 
@@ -273,7 +274,7 @@ void rnpgbe_diag_test(struct net_device *netdev, struct ethtool_test *eth_test,
 		}
 
 		/* Offline tests */
-		e_info(hw, "offline testing starting\n");
+		netdev_dbg(netdev, "offline testing starting\n");
 
 		//if (if_running)
 		//	rnpgbe_close(netdev);
@@ -284,7 +285,7 @@ void rnpgbe_diag_test(struct net_device *netdev, struct ethtool_test *eth_test,
 			eth_test->flags |= ETH_TEST_FL_FAILED;
 
 		//rnpgbe_reset(adapter);
-		e_info(hw, "register testing starting\n");
+		netdev_dbg(netdev, "register testing starting\n");
 		if (rnpgbe_reg_test(adapter, &data[0]))
 			eth_test->flags |= ETH_TEST_FL_FAILED;
 
@@ -295,7 +296,7 @@ void rnpgbe_diag_test(struct net_device *netdev, struct ethtool_test *eth_test,
 		 */
 		if (adapter->flags &
 		    (RNP_FLAG_SRIOV_ENABLED | RNP_FLAG_VMDQ_ENABLED)) {
-			e_info(hw, "Skip MAC loopback diagnostic in VT mode\n");
+			netdev_dbg(netdev, "Skip MAC loopback diagnostic in VT mode\n");
 			data[3] = 0;
 			goto skip_loopback;
 		}
@@ -306,7 +307,7 @@ skip_loopback:
 		/* clear testing bit and return adapter to previous state */
 		clear_bit(__RNP_TESTING, &adapter->state);
 	} else {
-		e_info(hw, "online testing starting\n");
+		netdev_dbg(netdev, "online testing starting\n");
 
 		/* Online tests */
 		if (rnpgbe_link_test(adapter, &data[4]))
@@ -378,7 +379,7 @@ int rnpgbe_get_ts_info(struct net_device *dev,
 		info->phc_index = ptp_clock_index(adapter->ptp_clock);
 	else
 		info->phc_index = -1;
-	dbg("phc_index is %d\n", info->phc_index);
+	netdev_dbg(dev, "phc_index is %d\n", info->phc_index);
 	info->so_timestamping =
 		SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE |
 		SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE |
@@ -400,8 +401,8 @@ int rnpgbe_get_ts_info(struct net_device *dev,
 
 static unsigned int rnpgbe_max_channels(struct rnpgbe_adapter *adapter)
 {
-	unsigned int max_combined;
 	struct rnpgbe_hw *hw = &adapter->hw;
+	unsigned int max_combined;
 
 	if (adapter->flags & RNP_FLAG_SRIOV_ENABLED) {
 		/* SR-IOV currently only allows 2 queue on the PF */
@@ -420,6 +421,9 @@ int rnpgbe_get_eee(struct net_device *netdev, struct ethtool_eee *edata)
 	struct rnpgbe_hw *hw = &adapter->hw;
 
 	if (!(hw->feature_flags & RNP_HW_FEATURE_EEE))
+		return -EOPNOTSUPP;
+
+	if (!hw->eee_capability)
 		return -EOPNOTSUPP;
 
 	if (hw->eee_capability & EEE_1000BT)
@@ -447,7 +451,7 @@ int rnpgbe_get_eee(struct net_device *netdev, struct ethtool_eee *edata)
 		edata->eee_enabled = false;
 		edata->eee_active = false;
 		edata->tx_lpi_enabled = false;
-		edata->advertised &= ~edata->advertised;
+		edata->advertised = 0;
 	}
 
 	return 0;
@@ -484,15 +488,15 @@ int rnpgbe_set_eee(struct net_device *netdev, struct ethtool_eee *edata)
 
 		if (!edata->advertised ||
 		    (edata->advertised &
-		    ~(ADVERTISE_100_FULL | ADVERTISE_1000_FULL))) {
+		    ~(SUPPORTED_100baseT_Full | SUPPORTED_1000baseT_Full))) {
 			dev_err(&adapter->pdev->dev,
 				"EEE Advertisement supports 100Base-Tx Full Duplex(0x08) 1000Base-T Full Duplex(0x20) or both(0x28)\n");
 			return -EINVAL;
 		}
 		adapter->local_eee = 0;
-		if (edata->advertised & ADVERTISE_100_FULL)
+		if (edata->advertised & SUPPORTED_100baseT_Full)
 			adapter->local_eee |= EEE_100BT;
-		if (edata->advertised & ADVERTISE_1000_FULL)
+		if (edata->advertised & SUPPORTED_1000baseT_Full)
 			adapter->local_eee |= EEE_1000BT;
 	} else if (!edata->eee_enabled) {
 		/* we set local eee to control eee */
@@ -576,9 +580,11 @@ int rnpgbe_get_module_info(struct net_device *dev,
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(dev);
 	struct rnpgbe_hw *hw = &adapter->hw;
-	struct device *info_dev = &hw->pdev->dev;
 	u8 module_id, diag_supported;
+	struct device *info_dev;
 	int rc;
+
+	info_dev = &hw->pdev->dev;
 
 	rnpgbe_mbx_get_lane_stat(hw);
 
@@ -624,8 +630,8 @@ int rnpgbe_get_module_eeprom(struct net_device *dev,
 			     struct ethtool_eeprom *eeprom, u8 *data)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(dev);
-	struct rnpgbe_hw *hw = &adapter->hw;
 	u16 start = eeprom->offset, length = eeprom->len;
+	struct rnpgbe_hw *hw = &adapter->hw;
 	int rc = 0;
 
 	rnpgbe_mbx_get_lane_stat(hw);
@@ -682,10 +688,10 @@ int rnpgbe_set_ringparam(struct net_device *netdev,
 			 struct netlink_ext_ack __always_unused *extack)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
-	struct rnpgbe_ring *temp_ring;
 	struct rnpgbe_hw *hw = &adapter->hw;
-	int i, err = 0;
 	u32 new_rx_count, new_tx_count;
+	struct rnpgbe_ring *temp_ring;
+	int i, err = 0;
 
 	if (ring->rx_mini_pending || ring->rx_jumbo_pending)
 		return -EINVAL;
@@ -841,8 +847,8 @@ int rnpgbe_get_dump_flag(struct net_device *netdev, struct ethtool_dump *dump)
 int rnpgbe_get_dump_data(struct net_device *netdev, struct ethtool_dump *dump,
 			 void *buffer)
 {
-	int err;
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	int err;
 
 	err = rnpgbe_mbx_get_dump(&adapter->hw, dump->flag, buffer, dump->len);
 	if (err)
@@ -868,7 +874,6 @@ int rnpgbe_get_coalesce(struct net_device *netdev,
 			struct ethtool_coalesce *coal,
 			struct kernel_ethtool_coalesce *kernel_coal,
 			struct netlink_ext_ack *extack)
-
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 
@@ -928,10 +933,9 @@ int rnpgbe_set_coalesce(struct net_device *netdev,
 			struct ethtool_coalesce *ec,
 			struct kernel_ethtool_coalesce *kernel_coal,
 			struct netlink_ext_ack *extack)
-
 {
-	int reset = 0;
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
+	int reset = 0;
 	u32 value;
 
 	if (!ec->use_adaptive_tx_coalesce)
@@ -1071,8 +1075,8 @@ static int rnpgbe_get_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 {
 	struct ethtool_rx_flow_spec *fsp =
 		(struct ethtool_rx_flow_spec *)&cmd->fs;
-	struct hlist_node *node2;
 	struct rnpgbe_fdir_filter *rule = NULL;
+	struct hlist_node *node2;
 
 	/* report total rule count */
 	cmd->data = adapter->fdir_pballoc;
@@ -1184,8 +1188,8 @@ static int rnpgbe_get_ethtool_fdir_all(struct rnpgbe_adapter *adapter,
 				       struct ethtool_rxnfc *cmd,
 				       u32 *rule_locs)
 {
-	struct hlist_node *node2;
 	struct rnpgbe_fdir_filter *rule;
+	struct hlist_node *node2;
 	int cnt = 0;
 
 	/* report total rule count */
@@ -1209,17 +1213,16 @@ int rnpgbe_get_rxnfc(struct net_device *dev, struct ethtool_rxnfc *cmd,
 		     u32 *rule_locs)
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(dev);
-	int ret = -EOPNOTSUPP;
 	struct rnpgbe_hw *hw = &adapter->hw;
+	int ret = -EOPNOTSUPP;
 
 	switch (cmd->cmd) {
 	case ETHTOOL_GRXRINGS:
-		if (adapter->flags & RNP_FLAG_SRIOV_ENABLED) {
-			/* we fix 2 when srio on */
+		if (adapter->flags & RNP_FLAG_SRIOV_ENABLED)
 			cmd->data = hw->sriov_ring_limit;
-		} else {
+		else
 			cmd->data = adapter->num_rx_queues;
-		}
+
 		ret = 0;
 		break;
 	case ETHTOOL_GRXCLSRLCNT:
@@ -1286,8 +1289,9 @@ static int rnpgbe_flowspec_to_flow_type(struct rnpgbe_adapter *adapter,
 					u8 *flow_type,
 					struct rnpgbe_fdir_filter *input)
 {
-	int i;
 	int ret = 1;
+	int i;
+	struct net_device *netdev = adapter->netdev;
 	/* not support flow_ext */
 	if (fsp->flow_type & FLOW_EXT)
 		return 0;
@@ -1344,7 +1348,7 @@ static int rnpgbe_flowspec_to_flow_type(struct rnpgbe_adapter *adapter,
 	/* layer2 flow */
 	if (*flow_type == RNP_ATR_FLOW_TYPE_ETHER) {
 		if (adapter->layer2_count < 0) {
-			e_err(drv, "layer2 count full\n");
+			netdev_err(netdev, "layer2 count full\n");
 			ret = 0;
 		}
 		/* should check dst mac filter */
@@ -1374,72 +1378,72 @@ static int rnpgbe_flowspec_to_flow_type(struct rnpgbe_adapter *adapter,
 	} else if (*flow_type == RNP_ATR_FLOW_TYPE_IPV4) {
 		if (adapter->fdir_mode == fdir_mode_tuple5) {
 			if (adapter->tuple_5_count < 0) {
-				e_err(drv, "tuple 5 count full\n");
+				netdev_err(netdev, "tuple 5 count full\n");
 				ret = 0;
 			}
 			if (fsp->h_u.usr_ip4_spec.ip4src != 0 &&
 			    fsp->m_u.usr_ip4_spec.ip4src != htonl(0xffffffff)) {
-				e_err(drv, "ip src mask error\n");
+				netdev_err(netdev, "ip src mask error\n");
 				ret = 0;
 			}
 			if (fsp->h_u.usr_ip4_spec.ip4dst != 0 &&
 			    fsp->m_u.usr_ip4_spec.ip4dst != htonl(0xffffffff)) {
-				e_err(drv, "ip dst mask error\n");
+				netdev_err(netdev, "ip dst mask error\n");
 				ret = 0;
 			}
 			if (fsp->h_u.usr_ip4_spec.proto != 0 &&
 			    fsp->m_u.usr_ip4_spec.proto != 0xff) {
-				e_err(drv, "ip l4 proto mask error\n");
+				netdev_err(netdev, "ip l4 proto mask error\n");
 				ret = 0;
 			}
 		} else {
 			if (adapter->tuple_5_count < 0) {
-				e_err(drv, "tcam count full\n");
+				netdev_err(netdev, "tcam count full\n");
 				ret = 0;
 			}
 			/* tcam mode can support mask */
 		}
 		/* not support l4_4_bytes */
 		if (fsp->h_u.usr_ip4_spec.l4_4_bytes != 0) {
-			e_err(drv, "ip l4_4_bytes error\n");
+			netdev_err(netdev, "ip l4_4_bytes error\n");
 			ret = 0;
 		}
 	} else {
 		if (adapter->fdir_mode == fdir_mode_tuple5) {
 			/* should check mask all ff */
 			if (adapter->tuple_5_count < 0) {
-				e_err(drv, "tuple 5 count full\n");
+				netdev_err(netdev, "tuple 5 count full\n");
 				ret = 0;
 			}
 			if (fsp->h_u.tcp_ip4_spec.ip4src != 0 &&
 			    fsp->m_u.tcp_ip4_spec.ip4src != htonl(0xffffffff)) {
-				e_err(drv, "src mask error\n");
+				netdev_err(netdev, "src mask error\n");
 				ret = 0;
 			}
 			if (fsp->h_u.tcp_ip4_spec.ip4dst != 0 &&
 			    fsp->m_u.tcp_ip4_spec.ip4dst != htonl(0xffffffff)) {
-				e_err(drv, "dst mask error\n");
+				netdev_err(netdev, "dst mask error\n");
 				ret = 0;
 			}
 			if (fsp->h_u.tcp_ip4_spec.psrc != 0 &&
 			    fsp->m_u.tcp_ip4_spec.psrc != htons(0xffff)) {
-				e_err(drv, "src port mask error\n");
+				netdev_err(netdev, "src port mask error\n");
 				ret = 0;
 			}
 			if (fsp->h_u.tcp_ip4_spec.pdst != 0 &&
 			    fsp->m_u.tcp_ip4_spec.pdst != htons(0xffff)) {
-				e_err(drv, "src port mask error\n");
+				netdev_err(netdev, "src port mask error\n");
 				ret = 0;
 			}
 		} else {
 			if (adapter->tuple_5_count < 0) {
-				e_err(drv, "tcam count full\n");
+				netdev_err(netdev, "tcam count full\n");
 				ret = 0;
 			}
 		}
 		/* l4 tos is not supported */
 		if (fsp->h_u.tcp_ip4_spec.tos != 0) {
-			e_err(drv, "tos error\n");
+			netdev_err(netdev, "tos error\n");
 			ret = 0;
 		}
 	}
@@ -1451,12 +1455,12 @@ int rnpgbe_update_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 				     struct rnpgbe_fdir_filter *input,
 				     u16 sw_idx)
 {
+	struct rnpgbe_fdir_filter *rule, *parent;
 	struct rnpgbe_hw *hw = &adapter->hw;
 	struct hlist_node *node2;
-	struct rnpgbe_fdir_filter *rule, *parent;
-	bool deleted = false;
 	u16 hw_idx_layer2 = 0;
 	u16 hw_idx_tuple5 = 0;
+	bool deleted = false;
 
 	s32 err;
 
@@ -1580,11 +1584,10 @@ static int rnpgbe_add_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 {
 	struct ethtool_rx_flow_spec *fsp =
 		(struct ethtool_rx_flow_spec *)&cmd->fs;
-	struct rnpgbe_fdir_filter *input;
-	struct rnpgbe_hw *hw = &adapter->hw;
-	int err;
-
 	u32 ring_cookie_high = fsp->ring_cookie >> 32;
+	struct rnpgbe_hw *hw = &adapter->hw;
+	struct rnpgbe_fdir_filter *input;
+	int err;
 
 	if (!(adapter->flags & RNP_FLAG_FDIR_PERFECT_CAPABLE))
 		return -EOPNOTSUPP;
@@ -1606,7 +1609,7 @@ static int rnpgbe_add_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 
 	/* Don't allow indexes to exist outside of available space */
 	if (fsp->location >= adapter->fdir_pballoc) {
-		e_err(drv, "Location out of range\n");
+		netdev_err(adapter->netdev, "Location out of range\n");
 		return -EINVAL;
 	}
 
@@ -1618,16 +1621,13 @@ static int rnpgbe_add_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 
 	/* record flow type */
 	if (!rnpgbe_flowspec_to_flow_type(adapter, fsp,
-					  &input->filter.formatted.flow_type, input)) {
-		e_err(drv, "Unrecognized flow type\n");
+					  &input->filter.formatted.flow_type,
+					  input)) {
+		netdev_err(adapter->netdev, "Unrecognized flow type\n");
 		goto err_out;
 	}
 
-	if (input->filter.formatted.flow_type == RNP_ATR_FLOW_TYPE_ETHER) {
-		/* used to determine hw reg offset */
-		// input->hw_idx = adapter->layer2_count;
-	} else if (input->filter.formatted.flow_type ==
-		   RNP_ATR_FLOW_TYPE_IPV4) {
+	if (input->filter.formatted.flow_type == RNP_ATR_FLOW_TYPE_IPV4) {
 		/* Copy input into formatted structures */
 		input->filter.formatted.src_ip[0] =
 			fsp->h_u.usr_ip4_spec.ip4src;
@@ -1645,7 +1645,7 @@ static int rnpgbe_add_ethtool_fdir_entry(struct rnpgbe_adapter *adapter,
 			fsp->h_u.usr_ip4_spec.proto;
 		input->filter.formatted.inner_mac_mask[0] =
 			fsp->m_u.usr_ip4_spec.proto;
-	} else { /* tcp or udp or sctp*/
+	} else if (input->filter.formatted.flow_type != RNP_ATR_FLOW_TYPE_ETHER) {
 		/* Copy input into formatted structures */
 		input->filter.formatted.src_ip[0] =
 			fsp->h_u.tcp_ip4_spec.ip4src;
@@ -1782,11 +1782,11 @@ int rnpgbe_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key, u8 *hfunc)
 
 static int check_fw_type(struct rnpgbe_hw *hw, const u8 *data, int len)
 {
+	struct crc32_info *info = (struct crc32_info *)(data + CRC_OFFSET);
+	u32 crc32 = 0xffffffff;
+	u32 crc32_goal;
 	u32 device_id;
 	int ret = 0;
-	u32 crc32_goal;
-	u32 crc32 = 0xffffffff;
-	struct crc32_info *info = (struct crc32_info *)(data + CRC_OFFSET);
 
 	if (info->magic == CRC32_MAGIC) {
 		crc32_goal = info->crc32;
@@ -1895,8 +1895,10 @@ int rnpgbe_set_rxfh(struct net_device *netdev, const u32 *indir, const u8 *key,
 {
 	struct rnpgbe_adapter *adapter = netdev_priv(netdev);
 	struct rnpgbe_hw *hw = &adapter->hw;
+	u32 reta_entries;
 	int i;
-	u32 reta_entries = rnpgbe_rss_indir_tbl_entries(adapter);
+
+	reta_entries = rnpgbe_rss_indir_tbl_entries(adapter);
 
 	if (hfunc) {
 		if (hw->ops.set_rss_hfunc) {

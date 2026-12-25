@@ -25,7 +25,7 @@ int rnpgbe_ndo_get_vf_config(struct net_device *netdev, int vf,
 			     struct ifla_vf_info *ivi);
 void rnpgbe_check_vf_rate_limit(struct rnpgbe_adapter *adapter);
 int rnpgbe_disable_sriov(struct rnpgbe_adapter *adapter);
-#if IS_ENABLED(CONFIG_PCI_IOV)
+#ifdef CONFIG_PCI_IOV
 void rnpgbe_enable_sriov_true(struct rnpgbe_adapter *adapter);
 void rnpgbe_enable_sriov(struct rnpgbe_adapter *adapter);
 #endif /* CONFIG_PCI_IOV */

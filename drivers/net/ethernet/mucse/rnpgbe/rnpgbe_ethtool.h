@@ -20,7 +20,7 @@ struct rnpgbe_stats {
 #define RNP_NUM_RX_QUEUES netdev->real_num_rx_queues
 #define RNP_NUM_TX_QUEUES netdev->real_num_tx_queues
 
-#define RNP_NETDEV_STAT(_net_stat)                                             \
+#define RNPGBE_NETDEV_STAT(_net_stat)                                             \
 	{                                                                      \
 		.stat_string = #_net_stat,                                     \
 		.sizeof_stat =                                                 \
@@ -28,7 +28,7 @@ struct rnpgbe_stats {
 		.stat_offset = offsetof(struct net_device_stats, _net_stat)    \
 	}
 
-#define RNP_HW_STAT(_name, _stat)                                              \
+#define RNPGBE_HW_STAT(_name, _stat)                                              \
 	{                                                                      \
 		.stat_string = _name,                                          \
 		.sizeof_stat = sizeof_field(struct rnpgbe_adapter, _stat),     \
