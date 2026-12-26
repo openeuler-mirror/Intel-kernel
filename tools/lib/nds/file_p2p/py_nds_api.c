@@ -532,7 +532,7 @@ static PyMethodDef NdsMethods[] = {
 	  "Internal test hook: duplicate the context fd.\n" },
 	{ "io_submit", py_nds_io_submit, METH_VARARGS,
 	  "io_submit(ctx, iocbs) -> int\n\n"
-	  "iocb: (opcode, fd, offset, iov[, rw_flags=0, host_pid=0, user_data=0])\n"
+	  "iocb: (opcode, fd, offset, iov, NDS_IO_F_REGISTERED_MEM[, host_pid=0, user_data=0])\n"
 	  "iov: sequence of (buf_addr, buf_len)\n" },
 	{ "io_getevents", py_nds_io_getevents, METH_VARARGS,
 	  "io_getevents(ctx, min_nr, nr[, timeout_sec=-1]) -> list|int\n\n"
