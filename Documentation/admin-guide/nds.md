@@ -32,6 +32,10 @@ three core designs:
    The process registers HBM ranges one time. The kernel caches the
    translation. A registered I/O does not call the NPU driver.
 
+The driver creates P2PDMA page mappings only for registered HBM ranges.
+It does not map the full HBM BAR. Unregistered HBM stays available to the
+NPU driver for mappings such as queue memory.
+
 ## Constraints
 
 ### CANN HDK
@@ -104,6 +108,28 @@ The submission ioctl returns `-EAGAIN` when the first item finds the
 queue full. If a later item finds the queue full, the ioctl returns the
 accepted prefix. Harvest events and retry.
 
+### Memory registration
+
+All I/O requires registered memory. Set `NDS_IO_F_REGISTERED_MEM` in
+`rw_flags` and set `host_pid` to zero. A request without
+`NDS_IO_F_REGISTERED_MEM` fails with `-EOPNOTSUPP`.
+
+The driver pins and maps the complete HAL pages that cover each
+registered range. A range can start or end inside a HAL page. The HAL
+page size must be a power of two of at least 2 MiB, and the physical
+address must align to the page size. A smaller page fails with
+`-EINVAL` even when the physical memory is contiguous.
+
+Each I/O vector must fit in one registered range. An address outside
+the registered ranges, or a vector that crosses a range boundary,
+fails with `-ERANGE`.
+
+Disjoint ranges that share a physical 2 MiB block fail with `-EBUSY`,
+even across different device files. Merge the ranges into one
+registration, or unregister the first range before you register the
+second one. Unregistration waits for I/O on the removed ranges, removes
+their mappings, and then releases the HAL pages.
+
 One memory registration call accepts 1 to 8192 ranges. One device file
 holds at most 65536 registered ranges.
 
@@ -149,13 +175,13 @@ dmesg | grep '^p2p:'
 ```
 
 Successful load prints the number of providers and the device major
-number. The first use of an HBM window also prints the mapped window:
+number. Each approved NPU provider also prints its selected vmemmap
+shift:
 
 ```text
 p2p: found 1 PCI P2PDMA provider(s), HBM in BAR 4
+p2p: 0000:xx:00.0: BAR 4 vmemmap_shift 9
 p2p: driver inserted done, major 240
-p2p: 0000:xx:00.0: added peer-to-peer DMA memory 0x...-0x... alignment 0x...
-p2p: 0000:xx:00.0: HBM window [0x..., 0x...) is ready
 ```
 
 ### Module parameters
@@ -163,16 +189,16 @@ p2p: 0000:xx:00.0: HBM window [0x..., 0x...) is ready
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `hbm_bar` | 4 | PCI BAR of the NPU that holds HBM |
-| `pagemap_align` | 0 | Pagemap alignment: 0, 4096, 2 MiB or 1 GiB |
+| `pagemap_align` | 0 | Pagemap alignment: 0, 4096 or 2 MiB |
 
 `hbm_bar` selects the BAR at module load. The default is BAR 4. An
 invalid BAR number fails module load with `-EINVAL`.
 
 `pagemap_align` sets the vmemmap alignment for approved NPU HBM BARs.
-The value 0 selects the maximum alignment that the hardware supports.
-Other valid values are 4096, 2097152, and 1073741824. Any other value
+The value 0 selects the maximum alignment up to 2 MiB that the hardware
+supports. Other valid values are 4096 and 2097152. Any other value
 fails module load with `-EINVAL`. A valid value above the maximum
-fails on first use with `-EOPNOTSUPP`. A device other than an
+fails module load with `-EOPNOTSUPP`. A device other than an
 approved Huawei NPU with HBM in BAR 4 uses base pages.
 
 ## Debugging
@@ -188,7 +214,8 @@ file to reset the cumulative counters.
 ### `memory` (mode 0400)
 
 Registered memory tables, with owner PID, range count, span, and
-the virtual and aligned address of each segment.
+the virtual address, aligned address, page size, range count, and
+vmemmap shift of each segment.
 
 The driver logs with the `p2p:` prefix. A failed request also logs
 the operation, the file, the length, and the error. The driver rate
@@ -247,7 +274,9 @@ Compatibility no-op. It always returns 0.
 
 Add HBM ranges to the process registration table. Ranges can be
 unsorted. Input ranges must not overlap. `flags` and all reserved
-fields must be zero.
+fields must be zero. The driver maps only the registered ranges. See
+Memory registration for page alignment and physical block ownership
+rules.
 
 #### `int nds_unregister_mem(const struct nds_mem_desc *desc)`
 
@@ -292,7 +321,7 @@ When no I/O is outstanding, it returns 0 immediately, even if
 
 #### `rw_flags`
 
-`0` for one-shot memory, or `NDS_IO_F_REGISTERED_MEM`.
+`NDS_IO_F_REGISTERED_MEM`. This flag is required.
 
 #### `obj.fd`
 
@@ -312,9 +341,7 @@ Opaque value that the completion event returns.
 
 #### `host_pid`
 
-Zero for registered memory. For one-shot I/O through the C
-library, leave it zero; the library fills in the caller PID. A raw
-UAPI caller must set the thread group ID from `getpid()`.
+Must be zero. One-shot I/O is not supported.
 
 Each completion event has `user_data` and `res`. A nonnegative
 `res` is the number of bytes transferred, including a short
@@ -326,7 +353,7 @@ read is a short read at end of file.
 
 ### C example
 
-This example reads a 1 MiB block into registered HBM. It assumes
+This example reads a 2 MiB block into registered HBM. It assumes
 that `hbm` comes from an NPU allocation such as `aclrtMalloc()`.
 
 ```c
@@ -339,7 +366,7 @@ that `hbm` comes from an NPU allocation such as `aclrtMalloc()`.
 #include <linux/p2p_dev_uapi.h>
 #include "nds_api.h"
 
-#define BUF_SIZE (1U << 20)
+#define BUF_SIZE (2U << 20)
 
 int main(void)
 {
@@ -418,9 +445,6 @@ int main(void)
         return 0;
 }
 ```
-
-For one-shot memory, clear `NDS_IO_F_REGISTERED_MEM`. The C library
-fills `host_pid` with the caller PID when the field is zero.
 
 Build the example against the library and the UAPI header:
 
