@@ -13,6 +13,7 @@
 #include <linux/range.h>
 #include <linux/sort.h>
 
+#include "mem_abi.h"
 #include "provider.h"
 
 /* The PCI BAR that holds HBM: BAR 4 on the PCI device. */
@@ -22,11 +23,10 @@ MODULE_PARM_DESC(hbm_bar, "PCI BAR of the PCI device that holds HBM (default 4)"
 
 static unsigned long pagemap_align;
 module_param(pagemap_align, ulong, 0444);
-MODULE_PARM_DESC(pagemap_align, "PCI P2PDMA pagemap alignment: 0=auto, 4K, 2M or 1G");
+MODULE_PARM_DESC(pagemap_align, "PCI P2PDMA pagemap alignment: 0=auto, PAGE_SIZE or 2M");
 
 static struct p2p_provider providers[P2P_MAX_DEVS];
 static unsigned int nr_providers;
-static DEFINE_MUTEX(provider_lock);
 
 static int p2p_provider_cmp(const void *a, const void *b)
 {
@@ -70,111 +70,149 @@ static bool p2p_provider_can_dedup(const struct p2p_provider *provider)
 
 static void p2p_provider_page_free(struct page *page)
 {
-	/* The provider owns the BAR pagemap for the module lifetime. */
+	/* The registration holds the mapping until all BVEC users drain. */
 }
 
 static const struct dev_pagemap_ops p2p_provider_pgmap_ops = {
 	.page_free = p2p_provider_page_free,
 };
 
-static int p2p_provider_register_pages(struct p2p_provider *provider)
+static int p2p_provider_ensure_init(struct p2p_provider *provider)
 {
-	struct range range = { .start = provider->start, .end = provider->end - 1 };
-	struct dev_pagemap *pgmap;
-	size_t align = PAGE_SIZE;
+	struct pci_dev *pdev = provider->pdev;
 	int err;
 
-	if (p2p_provider_can_dedup(provider)) {
-		align = pci_p2pdma_max_pagemap_align(provider->pdev, hbm_bar,
-						     range_len(&range), 0);
-		if (pagemap_align) {
-			if (align < pagemap_align) {
-				pci_err(provider->pdev,
-					"requested pagemap alignment %#lx exceeds maximum %#zx\n",
-					pagemap_align, align);
-				return -EOPNOTSUPP;
-			}
-			align = pagemap_align;
-		}
-	}
-
-	/* Keep PCI driver probe/unbind from changing devres during setup. */
-	device_lock(&provider->pdev->dev);
-	pgmap = get_dev_pagemap(PHYS_PFN(range.start), NULL);
-	if (!pgmap)
-		pgmap = get_dev_pagemap(PHYS_PFN(range.end), NULL);
-	if (pgmap) {
-		put_dev_pagemap(pgmap);
-		pci_err(provider->pdev, "BAR %d overlaps an existing pagemap\n", hbm_bar);
-		err = -EBUSY;
-		goto unlock_device;
-	}
-
-	err = pcim_p2pdma_init(provider->pdev);
-	if (err) {
-		pci_err(provider->pdev, "failed to initialize PCI P2PDMA provider: %d\n", err);
-		goto unlock_device;
-	}
-
-	pgmap = pci_p2pdma_alloc_pagemap(provider->pdev, hbm_bar, &range, 1,
-					 ilog2(align) - PAGE_SHIFT,
-					 &p2p_provider_pgmap_ops);
-	if (IS_ERR(pgmap)) {
-		err = PTR_ERR(pgmap);
-		pci_err(provider->pdev,
-			"failed to add peer-to-peer DMA memory %#llx-%#llx alignment %#zx: %d\n",
-			range.start, range.end, align, err);
-		goto unlock_device;
-	}
-
-	provider->pgmap = pgmap;
-	pci_info(provider->pdev, "added peer-to-peer DMA memory %#llx-%#llx alignment %#zx\n",
-		 range.start, range.end, align);
-unlock_device:
-	device_unlock(&provider->pdev->dev);
+	/*
+	 * The PCI helper checks and initializes devres once per binding.
+	 * An unbind can clear it between any two registrations.
+	 */
+	device_lock(&pdev->dev);
+	err = pcim_p2pdma_init(pdev);
+	device_unlock(&pdev->dev);
 	return err;
 }
 
-int p2p_provider_prepare(struct p2p_provider *provider)
+static int p2p_block_cmp(const void *a, const void *b)
 {
-	int err = 0;
+	unsigned long x = *(const unsigned long *)a;
+	unsigned long y = *(const unsigned long *)b;
 
-	/* Acquire the page mapping published by the release store. */
-	if (smp_load_acquire(&provider->ready))
-		return 0;
+	return (x > y) - (x < y);
+}
 
-	mutex_lock(&provider_lock);
-	if (provider->ready)
-		goto unlock;
+static int p2p_coalesce_blocks(const unsigned long *blocks, size_t nr, struct range *ranges)
+{
+	int n = 0;
+	size_t i;
 
-	err = p2p_provider_register_pages(provider);
-	if (err)
-		goto unlock;
+	for (i = 0; i < nr; i++) {
+		if (i && blocks[i] == blocks[i - 1]) {
+			pr_err_ratelimited("duplicate physical 2 MiB block %#lx\n", blocks[i]);
+			return -EBUSY;
+		}
+		if (!i || blocks[i] != blocks[i - 1] + 1)
+			ranges[n++].start = (u64)blocks[i] * SZ_2M;
+		ranges[n - 1].end = (u64)blocks[i] * SZ_2M + SZ_2M - 1;
+	}
+	return n;
+}
 
-	/* Publish the page mapping to concurrent callers. */
-	smp_store_release(&provider->ready, true);
-	pci_info(provider->pdev, "HBM window [0x%llx, 0x%llx) is ready\n",
-		 provider->start, provider->end);
-unlock:
-	mutex_unlock(&provider_lock);
-	return err;
+/* Use absolute 2 MiB indices so BAR alignment cannot shift a block. */
+struct dev_pagemap *p2p_provider_map_region(struct p2p_provider *provider,
+					    const struct p2p_page_info *pages,
+					    u32 count, u32 page_size, void *owner)
+{
+	u32 per_page = page_size / SZ_2M;
+	size_t nr = (size_t)count * per_page;
+	struct dev_pagemap *pgmap;
+	unsigned long *blocks;
+	struct range *ranges;
+	int n, err;
+	size_t i;
+
+	if (nr > INT_MAX)
+		return ERR_PTR(-E2BIG);
+	err = p2p_provider_ensure_init(provider);
+	if (err) {
+		dev_err_ratelimited(&provider->pdev->dev, "P2PDMA init failed: %d\n", err);
+		return ERR_PTR(err);
+	}
+
+	blocks = kvmalloc_array(nr, sizeof(*blocks), GFP_KERNEL);
+	if (!blocks)
+		return ERR_PTR(-ENOMEM);
+	/* One HAL page can contribute at most one contiguous range. */
+	ranges = kvmalloc_array(count, sizeof(*ranges), GFP_KERNEL);
+	if (!ranges) {
+		kvfree(blocks);
+		return ERR_PTR(-ENOMEM);
+	}
+	for (i = 0; i < nr; i++)
+		blocks[i] = pages[i / per_page].pa / SZ_2M + i % per_page;
+	sort(blocks, nr, sizeof(*blocks), p2p_block_cmp, NULL);
+	n = p2p_coalesce_blocks(blocks, nr, ranges);
+	if (n < 0) {
+		pgmap = ERR_PTR(n);
+		goto out;
+	}
+
+	mutex_lock(&provider->map_lock);
+	for (i = 0; i < nr; i++) {
+		err = xa_insert(&provider->busy_blocks, blocks[i], owner, GFP_KERNEL);
+		if (err) {
+			if (err == -EBUSY)
+				pr_err_ratelimited("2 MiB block %#lx (PA %#llx) is busy\n",
+						   blocks[i], (u64)blocks[i] * SZ_2M);
+			pgmap = ERR_PTR(err);
+			goto rollback;
+		}
+	}
+	mutex_unlock(&provider->map_lock);
+
+	pgmap = pci_p2pdma_alloc_pagemap(provider->pdev, provider->bar, ranges, n,
+					 provider->vmemmap_shift, &p2p_provider_pgmap_ops);
+	if (!IS_ERR(pgmap))
+		goto out;
+	dev_err_ratelimited(&provider->pdev->dev, "BAR %d pagemap for %d ranges failed: %pe\n",
+			    provider->bar, n, pgmap);
+
+	mutex_lock(&provider->map_lock);
+rollback:
+	while (i)
+		xa_erase(&provider->busy_blocks, blocks[--i]);
+	mutex_unlock(&provider->map_lock);
+out:
+	kvfree(ranges);
+	kvfree(blocks);
+	return pgmap;
+}
+
+void p2p_provider_unmap_region(struct p2p_provider *provider, struct dev_pagemap *pgmap,
+			       const struct p2p_page_info *pages, u32 count, u32 page_size)
+{
+	u32 i, j;
+
+	/* Keep all reservations until the kernel has removed the PFNs. */
+	pci_p2pdma_free_pagemap(pgmap);
+	mutex_lock(&provider->map_lock);
+	for (i = 0; i < count; i++)
+		for (j = 0; j < page_size / SZ_2M; j++)
+			xa_erase(&provider->busy_blocks, pages[i].pa / SZ_2M + j);
+	mutex_unlock(&provider->map_lock);
 }
 
 int p2p_providers_init(void)
 {
 	struct pci_dev *pdev = NULL;
-	unsigned int found = 0;
+	unsigned int found = 0, i;
 
 	if (hbm_bar < 0 || hbm_bar >= PCI_STD_NUM_BARS) {
 		pr_err("invalid hbm_bar %d\n", hbm_bar);
 		return -EINVAL;
 	}
-	if (pagemap_align && pagemap_align != PAGE_SIZE && pagemap_align != PMD_SIZE &&
-	    pagemap_align != PUD_SIZE) {
-		pr_err("invalid pagemap_align %#lx; use 0, %#lx, %#lx or %#lx\n", pagemap_align,
-		       PAGE_SIZE, (unsigned long)PMD_SIZE, (unsigned long)PUD_SIZE);
+	if (pagemap_align && pagemap_align != PAGE_SIZE &&
+	    (pagemap_align != SZ_2M || PMD_SIZE != SZ_2M))
 		return -EINVAL;
-	}
 
 	for_each_pci_dev(pdev) {
 		struct p2p_provider *provider;
@@ -199,7 +237,29 @@ int p2p_providers_init(void)
 	}
 
 	sort(providers, found, sizeof(*providers), p2p_provider_cmp, NULL);
-	nr_providers = found;
+	for (i = 0; i < found; i++) {
+		struct p2p_provider *provider = &providers[i];
+		size_t align = PAGE_SIZE;
+
+		provider->bar = hbm_bar;
+		if (IS_ALIGNED(SZ_2M, PMD_SIZE) && p2p_provider_can_dedup(provider))
+			align = pci_p2pdma_max_pagemap_align(provider->pdev, hbm_bar, SZ_2M, 0);
+		align = min_t(size_t, align, SZ_2M);
+		if (pagemap_align > align) {
+			pci_err(provider->pdev, "BAR %d pagemap alignment %lu exceeds %zu\n",
+				hbm_bar, pagemap_align, align);
+			while (i < found)
+				pci_dev_put(providers[i++].pdev);
+			p2p_providers_exit();
+			return -EOPNOTSUPP;
+		}
+		provider->vmemmap_shift = ilog2(pagemap_align ?: align) - PAGE_SHIFT;
+		pci_info(provider->pdev, "BAR %d vmemmap_shift %u\n", hbm_bar,
+			 provider->vmemmap_shift);
+		mutex_init(&provider->map_lock);
+		xa_init(&provider->busy_blocks);
+		nr_providers++;
+	}
 	pr_info("found %u PCI P2PDMA provider(s), HBM in BAR %d\n", found, hbm_bar);
 	return 0;
 }
@@ -211,7 +271,9 @@ void p2p_providers_exit(void)
 	for (i = 0; i < nr_providers; i++) {
 		struct p2p_provider *provider = &providers[i];
 
-		pci_p2pdma_free_pagemap(provider->pgmap);
+		WARN_ON(!xa_empty(&provider->busy_blocks));
+		xa_destroy(&provider->busy_blocks);
+		mutex_destroy(&provider->map_lock);
 		pci_dev_put(provider->pdev);
 		*provider = (struct p2p_provider) { };
 	}

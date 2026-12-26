@@ -2,7 +2,10 @@
 #ifndef P2P_PROVIDER_H_
 #define P2P_PROVIDER_H_
 
-#include <linux/types.h>
+#include <linux/mutex.h>
+#include <linux/xarray.h>
+
+struct p2p_page_info;
 
 struct dev_pagemap;
 struct pci_dev;
@@ -13,10 +16,10 @@ struct p2p_provider {
 	/* HBM window [start, end) in CPU physical address space. */
 	u64 start;
 	u64 end;
-	/* Set once the window has struct pages for I/O. */
-	bool ready;
-	/* XDS-owned BAR mapping. */
-	struct dev_pagemap *pgmap;
+	int bar;
+	unsigned int vmemmap_shift;
+	struct mutex map_lock;
+	struct xarray busy_blocks;
 };
 
 #define P2P_MAX_DEVS 32U
@@ -27,8 +30,11 @@ void p2p_providers_exit(void);
 /* Find the provider whose HBM window contains all of [@pa, @pa + @len). */
 struct p2p_provider *p2p_provider_find(u64 pa, u64 len);
 
-/* Make the HBM window a P2PDMA provider. Idempotent; may sleep. */
-int p2p_provider_prepare(struct p2p_provider *provider);
+struct dev_pagemap *p2p_provider_map_region(struct p2p_provider *provider,
+					    const struct p2p_page_info *pages,
+					    u32 count, u32 page_size, void *owner);
+void p2p_provider_unmap_region(struct p2p_provider *provider, struct dev_pagemap *pgmap,
+			       const struct p2p_page_info *pages, u32 count, u32 page_size);
 
 static inline bool p2p_provider_contains(const struct p2p_provider *provider,
 					 u64 pa, u64 len)
