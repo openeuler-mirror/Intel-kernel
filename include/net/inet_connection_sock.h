@@ -136,6 +136,7 @@ struct inet_connection_sock {
 	} icsk_mtup;
 	u32			  icsk_probes_tstamp;
 	u32			  icsk_user_timeout;
+	KABI_FILL_HOLE(unsigned char unhashed_state)
 
 	KABI_RESERVE(1)
 
