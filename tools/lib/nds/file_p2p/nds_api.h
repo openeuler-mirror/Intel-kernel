@@ -24,7 +24,7 @@
  *      Call nds_register_fs() again to add filesystems after initialization.
  *      Each device fd learns its NPU from the first buffer used with that fd.
  *
- *   2. (Optional) Register one or more HBM / CMB ranges:
+ *   2. Register one or more HBM / CMB ranges:
  *        struct nds_mem_desc mem = { .ranges = ranges, .nr = nr };
  *        nds_register_mem(&mem);
  *      Later I/Os that use those VAs set NDS_IO_F_REGISTERED_MEM; the kernel
@@ -44,7 +44,7 @@
  *            .offset   = ...,
  *            .iov      = &iov,
  *            .iov_cnt  = 1,
- *            .rw_flags = 0,          // or NDS_IO_F_REGISTERED_MEM
+ *            .rw_flags = NDS_IO_F_REGISTERED_MEM,
  *            .host_pid = 0,          // must be 0 with REGISTERED_MEM
  *            .user_data = cookie,    // echoed in completion events
  *        };
@@ -134,9 +134,8 @@ struct nds_io_vec {
  * One async I/O request. Fill an array of these and pass to nds_io_submit().
  *
  * iov / iov_cnt describe the HBM (or CMB) VA windows for this transfer.
- * With NDS_IO_F_REGISTERED_MEM, iov[0] selects a region previously passed to
- * nds_register_mem(); the kernel requires every vector to fit that
- * range. Otherwise buffers are one-shot.
+ * Set NDS_IO_F_REGISTERED_MEM. Each vector must fit in one range
+ * registered with nds_register_mem(). A request may use multiple ranges.
  *
  * offset is the byte offset in obj.fd; the kernel maps it to the underlying
  * blocks (no FIEMAP / fallocate step in userspace). Filesystem alignment and
@@ -152,10 +151,7 @@ struct nds_io_cb {
 	uint64_t user_data;		/* opaque cookie, returned in events */
 	const struct nds_io_vec *iov;
 	uint32_t iov_cnt;
-	/*
-	 * For one-shot I/O, use 0 or the PID of the calling process.
-	 * Must be 0 when NDS_IO_F_REGISTERED_MEM is set.
-	 */
+	/* Must be zero. */
 	int32_t host_pid;
 	uint64_t reserved[2];		/* must be zero */
 };
@@ -183,6 +179,8 @@ int nds_register_fs(const struct nds_fs_desc *desc);
 int nds_unregister_fs(const struct nds_fs_desc *desc);
 
 /*
+ * Ranges may cover part of a HAL page. HAL pages must be at least 2 MiB.
+ * Disjoint ranges that share a physical block return -EBUSY, even across fds.
  * Register ranges in one or more calls. One registered I/O may use any
  * registered ranges. Each vector must fit in one range. An unregistered
  * address or a vector that crosses a range boundary returns -ERANGE.

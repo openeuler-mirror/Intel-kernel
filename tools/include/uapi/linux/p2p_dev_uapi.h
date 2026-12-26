@@ -8,7 +8,7 @@
  * UAPI v0.10: PCI P2PDMA + asynchronous VFS I/O.
  *
  * All clients open /dev/p2p_device. An fd learns its provider from the first
- * registered or one-shot buffer. Later buffers on that fd must use the same
+ * registered buffer. Later buffers on that fd must use the same
  * provider. No request or device-node name carries a PCI device id.
  */
 /* GET_INFO uses bits 15:8 for major and bits 7:0 for minor. */
@@ -40,10 +40,10 @@ struct p2p_iov {
  */
 struct p2p_io_param {
 	unsigned int op;          /* P2P_IO_READ / P2P_IO_WRITE */
-	unsigned int flags;       /* P2P_IO_F_* */
+	unsigned int flags;       /* must be P2P_IO_F_REGISTERED_MEM */
 	int file_fd;              /* regular file or block device; no O_APPEND */
-	int host_pid;             /* caller TGID for one-shot; 0 if registered */
-	__s32 mem_fd;             /* ignored unless P2P_IO_F_REGISTERED_MEM is set */
+	int host_pid;             /* must be zero */
+	__s32 mem_fd;             /* registration fd, required */
 	__u32 mem_reserved;       /* must be zero */
 	__u64 user_data;          /* echo'd in the completion event */
 	__u64 offset;             /* byte offset in file_fd */
@@ -89,6 +89,8 @@ struct p2p_mem_range {
 #define P2P_MEM_MAX_TOTAL_RANGES 65536U
 
 /*
+ * Ranges may cover part of a HAL page. HAL pages must be at least 2 MiB.
+ * Disjoint ranges that share a physical block return -EBUSY, even across fds.
  * Add non-overlapping VA ranges to the fd's table. Input overlap is -EINVAL,
  * existing overlap is -EEXIST, and exceeding the per-fd limit is -E2BIG.
  * The update is atomic. Only the opener's thread group can change the table.
@@ -102,7 +104,7 @@ struct p2p_mem_register_param {
 
 /*
  * Remove exact registered ranges and wait for their users before unpinning.
- * A missing start is -ENOENT. A size mismatch or duplicate range is -EINVAL.
+ * A missing start, size mismatch or duplicate range returns -EINVAL.
  * The update is atomic.
  */
 struct p2p_mem_unregister_param {

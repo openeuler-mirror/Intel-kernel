@@ -39,6 +39,7 @@
 #include <linux/magic.h>
 #include <linux/pci.h>
 #include <linux/pfn.h>
+#include <linux/memremap.h>
 #include <linux/uio.h>
 
 #include <linux/p2p_dev_uapi.h>
@@ -48,7 +49,6 @@
 
 #define P2P_MAX_IOV 65536U
 #define P2P_MAX_IOV_SIZE (2U << 30)
-#define P2P_MIN_PAGE_SIZE (4U << 10)
 /* Power-of-two CQ; caps in-flight and unharvested I/O per batch. */
 #define P2P_CQ_SIZE P2P_MAX_IO_NR
 #define P2P_CQ_MASK (P2P_CQ_SIZE - 1)
@@ -66,15 +66,14 @@ struct p2p_iov_map {
 	u32 pa_num;
 };
 
-struct p2p_pinned_pa {
-	struct p2p_iov_map *maps;
-	unsigned int pinned_map_nr;
-};
-
 struct p2p_mem_region {
 	u64 addr;
 	u64 end;
 	struct p2p_iov_map map;
+	struct p2p_provider *provider;
+	struct dev_pagemap *pgmap;
+	/* Unmap regions in parallel to reduce time spent waiting for RCU. */
+	struct work_struct unpin_work;
 	atomic_t table_refs;
 	struct completion unused;
 	struct list_head node;
@@ -94,19 +93,10 @@ struct p2p_mem_table {
 	struct rcu_head rcu;
 };
 
-struct p2p_pinned_io_mem {
-	bool pinned;
-	bool reg_mem;
-	union {
-		struct p2p_pinned_pa *pinned_pa;
-		struct p2p_mem_table *mem_table;
-	};
-};
-
 struct p2p_pinned_iov {
 	struct p2p_pa_iov *pa_iov;
 	unsigned int pa_iov_nr;
-	struct p2p_pinned_io_mem pinned_mem;
+	struct p2p_mem_table *mem_table;
 };
 
 struct p2p_io_context;
@@ -152,7 +142,7 @@ struct p2p_io_context {
 	/* One bvec for each physically contiguous run. */
 	struct bio_vec *bvec;
 	unsigned int bvec_nr;
-	struct p2p_pinned_io_mem pinned_mem;
+	struct p2p_mem_table *mem_table;
 	u64 data_size;
 	u64 user_data;
 	struct completion io_done;
@@ -234,9 +224,11 @@ int p2p_debugfs_memory_show(struct seq_file *seq, void *unused)
 		for (i = 0; i < table->nr_regions; i++) {
 			const struct p2p_mem_region *region = table->regions[i];
 
-			seq_printf(seq, "  segment %u: va [0x%llx, 0x%llx) aligned 0x%llx page_size 0x%x\n",
-				   i, region->addr, region->end, region->map.aligned_addr,
-				   region->map.page_size);
+			seq_printf(seq, "  segment %u: va [0x%llx, 0x%llx) aligned 0x%llx ",
+				   i, region->addr, region->end, region->map.aligned_addr);
+			seq_printf(seq, "page_size 0x%x nr_range %d vmemmap_shift %u\n",
+				   region->map.page_size, region->pgmap->nr_range,
+				   region->provider->vmemmap_shift);
 		}
 		percpu_ref_put(&table->io_refs);
 	}
@@ -300,23 +292,22 @@ static int p2p_release(struct inode *inode, struct file *file)
 static int p2p_pin_va_range(u64 addr, u64 size, struct p2p_iov_map *map)
 {
 	struct p2p_page_table *page_table = NULL;
-	u64 end, get_addr, get_end, retry_end, aligned_addr, aligned_end;
-	u64 page_size, page_num;
+	u64 end, get_addr, get_end, retry_end;
+	u64 page_size, page_num, aligned_addr;
 	bool retry_2m = false;
 	u32 page_shift;
 	int err;
 
 	/* Start with 4 KiB alignment, independent of the host page size. */
-	get_addr = round_down(addr, (u64)P2P_MIN_PAGE_SIZE);
+	get_addr = round_down(addr, (u64)SZ_4K);
 	if (check_add_overflow(addr, size, &end) ||
-	    check_add_overflow(end, (u64)P2P_MIN_PAGE_SIZE - 1, &get_end))
+	    check_add_overflow(end, (u64)SZ_4K - 1, &get_end))
 		return -EOVERFLOW;
-	get_end = round_down(get_end, (u64)P2P_MIN_PAGE_SIZE);
+	get_end = round_down(get_end, (u64)SZ_4K);
 
 	err = p2p_mem_get_pages(get_addr, get_end - get_addr, &page_table);
 	/* Some A2 drivers require the query to cover whole 2 MiB HBM pages. */
-	if (err == -EOPNOTSUPP &&
-	    (!IS_ALIGNED(get_addr, SZ_2M) || !IS_ALIGNED(get_end, SZ_2M)) &&
+	if (err == -EOPNOTSUPP && (!IS_ALIGNED(get_addr, SZ_2M) || !IS_ALIGNED(get_end, SZ_2M)) &&
 	    !check_add_overflow(end, (u64)SZ_2M - 1, &retry_end)) {
 		get_addr = round_down(addr, (u64)SZ_2M);
 		get_end = round_down(retry_end, (u64)SZ_2M);
@@ -330,9 +321,9 @@ static int p2p_pin_va_range(u64 addr, u64 size, struct p2p_iov_map *map)
 	}
 
 	page_size = page_table ? page_table->page_size : 0;
-	if (!page_table || page_table->version != P2P_GET_PAGE_VERSION || !page_table->pages_info ||
-	    page_size < P2P_MIN_PAGE_SIZE || page_size > U32_MAX || !is_power_of_2(page_size) ||
-	    (retry_2m && page_size != SZ_2M)) {
+	if (!page_table || page_table->version != P2P_GET_PAGE_VERSION ||
+	    !page_table->pages_info || page_size < SZ_2M || page_size > U32_MAX ||
+	    !is_power_of_2(page_size) || (retry_2m && page_size != SZ_2M)) {
 		p2p_pr_err_rl("bad table: VA %#llx@%#llx, HAL [%#llx, %#llx): ver %u page %#llx\n",
 			      addr, size, get_addr, get_end,
 			      page_table ? page_table->version : 0, page_size);
@@ -340,15 +331,9 @@ static int p2p_pin_va_range(u64 addr, u64 size, struct p2p_iov_map *map)
 		goto put_pages;
 	}
 
-	/* The first PA is for the base of the returned page containing addr. */
-	aligned_addr = round_down(addr, page_size);
-	if (check_add_overflow(end, page_size - 1, &aligned_end)) {
-		err = -EOVERFLOW;
-		goto put_pages;
-	}
-	aligned_end = round_down(aligned_end, page_size);
 	page_shift = ilog2(page_size);
-	page_num = (aligned_end - aligned_addr) >> page_shift;
+	aligned_addr = round_down(addr, page_size);
+	page_num = ((end - 1 - aligned_addr) >> page_shift) + 1;
 	if (page_num > U32_MAX || page_table->page_num != page_num) {
 		p2p_pr_err_rl("VA %#llx@%#llx, HAL [%#llx, %#llx): page count %llu expected %llu\n",
 			      addr, size, get_addr, get_end, page_table->page_num, page_num);
@@ -387,8 +372,12 @@ static int p2p_check_pa_list(struct p2p_provider **provider, const struct p2p_io
 		struct p2p_provider *found;
 		u64 pa = map->page_table->pages_info[i].pa;
 
-		if (likely(*provider &&
-			   p2p_provider_contains(*provider, pa, map->page_size)))
+		if (!IS_ALIGNED(pa, map->page_size)) {
+			p2p_pr_err_rl("PA %#llx is misaligned for page size %#x\n",
+				      pa, map->page_size);
+			return -EINVAL;
+		}
+		if (likely(*provider && p2p_provider_contains(*provider, pa, map->page_size)))
 			continue;
 		found = p2p_provider_find(pa, map->page_size);
 		if (!found) {
@@ -415,17 +404,6 @@ static int p2p_bind_provider(struct p2p_batch *batch, struct p2p_provider *provi
 		return bound == provider ? 0 : -EXDEV;
 	bound = cmpxchg(&batch->provider, NULL, provider);
 	return !bound || bound == provider ? 0 : -EXDEV;
-}
-
-static void p2p_put_pinned_pa(struct p2p_pinned_pa *pinned_pa)
-{
-	unsigned int i;
-
-	for (i = 0; i < pinned_pa->pinned_map_nr; i++)
-		p2p_mem_put_pages(pinned_pa->maps[i].page_table);
-
-	kvfree(pinned_pa->maps);
-	kfree(pinned_pa);
 }
 
 static void p2p_free_mem_table_rcu(struct rcu_head *rcu)
@@ -541,21 +519,46 @@ static void p2p_revoke_mem_table(struct p2p_batch *batch, struct list_head *revo
 
 static void p2p_unpin_mem_region(struct p2p_mem_region *region)
 {
-	p2p_mem_put_pages(region->map.page_table);
-	kfree(region);
+	struct p2p_iov_map *map = &region->map;
+
+	if (region->pgmap)
+		p2p_provider_unmap_region(region->provider, region->pgmap,
+					  map->page_table->pages_info, map->pa_num, map->page_size);
+	p2p_mem_put_pages(map->page_table);
+}
+
+static void p2p_unpin_work(struct work_struct *work)
+{
+	p2p_unpin_mem_region(container_of(work, struct p2p_mem_region, unpin_work));
 }
 
 static void p2p_destroy_mem_regions(struct list_head *revoked)
 {
 	struct p2p_mem_region *region, *next;
+	bool parallel = !list_is_singular(revoked);
 
-	list_for_each_entry_safe(region, next, revoked, node) {
-		list_del(&region->node);
+	/* Drain table users before queuing unmaps on the same workqueue. */
+	list_for_each_entry(region, revoked, node) {
 		pr_debug("waiting for memory range [%#llx, %#llx) to become unused\n",
 			 region->addr, region->end);
 		wait_for_completion(&region->unused);
 		pr_debug("memory range [%#llx, %#llx) is unused\n", region->addr, region->end);
-		p2p_unpin_mem_region(region);
+	}
+
+	if (parallel) {
+		list_for_each_entry(region, revoked, node) {
+			INIT_WORK(&region->unpin_work, p2p_unpin_work);
+			queue_work(p2p_mem_wq, &region->unpin_work);
+		}
+	}
+	list_for_each_entry_safe(region, next, revoked, node) {
+		list_del(&region->node);
+		if (parallel)
+			flush_work(&region->unpin_work);
+		else
+			p2p_unpin_mem_region(region);
+		pr_debug("unpinned memory range [%#llx, %#llx)\n", region->addr, region->end);
+		kfree(region);
 	}
 }
 
@@ -583,10 +586,19 @@ static struct p2p_mem_region *p2p_pin_mem_region(const struct p2p_mem_range *ran
 	err = p2p_check_pa_list(provider, map);
 	if (err)
 		goto unpin;
+	region->provider = *provider;
+	region->pgmap = p2p_provider_map_region(*provider, map->page_table->pages_info,
+						map->pa_num, map->page_size, region);
+	if (IS_ERR(region->pgmap)) {
+		err = PTR_ERR(region->pgmap);
+		region->pgmap = NULL;
+		goto unpin;
+	}
 	return region;
 
 unpin:
 	p2p_unpin_mem_region(region);
+	kfree(region);
 	return ERR_PTR(err);
 }
 
@@ -695,9 +707,6 @@ static int p2p_update_mem_ranges(struct p2p_batch *batch, const struct p2p_mem_r
 			}
 			list_add_tail(&regions[i]->node, &changed);
 		}
-		err = p2p_provider_prepare(provider);
-		if (err)
-			goto unpin_new;
 		p2p_merge_mem_regions(head, &changed);
 		total = batch->mem_region_nr + nr;
 	} else {
@@ -727,6 +736,7 @@ unpin_new:
 
 		list_del(&region->node);
 		p2p_unpin_mem_region(region);
+		kfree(region);
 	}
 free_regions:
 	kvfree(regions);
@@ -793,95 +803,6 @@ static inline void dump_bvec_content(const struct bio_vec *bvec)
 {
 }
 #endif
-
-static int get_pa_iov(struct p2p_batch *batch,
-		      const struct p2p_iov *iov, unsigned int iov_nr,
-		      struct p2p_pinned_iov *result)
-{
-	struct p2p_provider *provider = READ_ONCE(batch->provider);
-	struct p2p_pinned_pa *pinned_pa;
-	struct p2p_pa_iov *new_pa_iov;
-	struct p2p_iov_map *maps;
-	u64 next_pa = ULLONG_MAX;
-	unsigned int new_pa_iov_nr;
-	unsigned int n = 0, i;
-	int err;
-
-	pinned_pa = kzalloc(sizeof(*pinned_pa), GFP_KERNEL);
-	if (!pinned_pa)
-		return -ENOMEM;
-	pinned_pa->maps = kvcalloc(iov_nr, sizeof(*pinned_pa->maps), GFP_KERNEL);
-	if (!pinned_pa->maps) {
-		err = -ENOMEM;
-		goto put_pinned_pa;
-	}
-	maps = pinned_pa->maps;
-
-	new_pa_iov_nr = 0;
-	for (i = 0; i < iov_nr; i++) {
-		err = p2p_pin_va_range(iov[i].addr, iov[i].size, &maps[i]);
-		if (err)
-			goto put_pinned_pa;
-		pinned_pa->pinned_map_nr++;
-
-		err = p2p_check_pa_list(&provider, &maps[i]);
-		if (err)
-			goto put_pinned_pa;
-		if (check_add_overflow(new_pa_iov_nr, maps[i].pa_num, &new_pa_iov_nr)) {
-			err = -E2BIG;
-			goto put_pinned_pa;
-		}
-	}
-
-	new_pa_iov = kvmalloc_array(new_pa_iov_nr, sizeof(*new_pa_iov), GFP_KERNEL);
-	if (!new_pa_iov) {
-		err = -ENOMEM;
-		goto put_pinned_pa;
-	}
-
-	for (i = 0; i < iov_nr; i++) {
-		const struct p2p_iov_map *map = &maps[i];
-		const struct p2p_page_info *pages = map->page_table->pages_info;
-		u32 remaining = iov[i].size;
-		u32 offset = iov[i].addr - map->aligned_addr;
-		unsigned int j;
-
-		for (j = 0; j < map->pa_num; j++) {
-			u64 pa = pages[j].pa + offset;
-			u32 len = min(remaining, map->page_size - offset);
-
-			if (n && pa == next_pa)
-				new_pa_iov[n - 1].len += len;
-			else
-				new_pa_iov[n++] = (struct p2p_pa_iov) { .addr = pa, .len = len };
-			next_pa = pa + len;
-			remaining -= len;
-			offset = 0;
-		}
-	}
-
-	err = p2p_provider_prepare(provider);
-	if (err)
-		goto free_pa_iov;
-	err = p2p_bind_provider(batch, provider);
-	if (err)
-		goto free_pa_iov;
-	*result = (struct p2p_pinned_iov) {
-		.pa_iov = new_pa_iov,
-		.pa_iov_nr = n,
-		.pinned_mem = {
-			.pinned = true,
-			.pinned_pa = pinned_pa,
-		},
-	};
-	return 0;
-
-free_pa_iov:
-	kvfree(new_pa_iov);
-put_pinned_pa:
-	p2p_put_pinned_pa(pinned_pa);
-	return err;
-}
 
 static struct p2p_mem_table *p2p_get_mem_table_fd(int mem_fd)
 {
@@ -1000,11 +921,7 @@ static int get_registered_pa_iov(struct p2p_batch *batch, int mem_fd,
 	*result = (struct p2p_pinned_iov) {
 		.pa_iov = pa_iov,
 		.pa_iov_nr = n,
-		.pinned_mem = {
-			.pinned = true,
-			.reg_mem = true,
-			.mem_table = table,
-		},
+		.mem_table = table,
 	};
 	return 0;
 
@@ -1016,28 +933,26 @@ put_table:
 	return err;
 }
 
-static void p2p_unpin_io_mem(struct p2p_pinned_io_mem *pinned_mem)
+static void p2p_unpin_io_mem(struct p2p_io_context *io_ctx)
 {
-	if (!pinned_mem->pinned)
-		return;
+	struct p2p_mem_table *table = io_ctx->mem_table;
 
-	pinned_mem->pinned = false;
-	if (pinned_mem->reg_mem)
-		percpu_ref_put(&pinned_mem->mem_table->io_refs);
-	else
-		p2p_put_pinned_pa(pinned_mem->pinned_pa);
+	if (table) {
+		io_ctx->mem_table = NULL;
+		percpu_ref_put(&table->io_refs);
+	}
 }
 
 static void free_io_ctx(struct p2p_io_context *io_ctx)
 {
-	p2p_unpin_io_mem(&io_ctx->pinned_mem);
+	p2p_unpin_io_mem(io_ctx);
 	kvfree(io_ctx->bvec);
 	fput(io_ctx->file);
 	kfree(io_ctx);
 }
 
 static struct p2p_io_context *new_io_ctx(u32 op, struct file *file, struct bio_vec *bvec,
-					 unsigned int bvec_nr, struct p2p_pinned_io_mem *pinned_mem,
+					 unsigned int bvec_nr, struct p2p_mem_table *mem_table,
 					 u64 data_size, u64 user_data)
 {
 	struct p2p_io_context *io_ctx;
@@ -1050,7 +965,7 @@ static struct p2p_io_context *new_io_ctx(u32 op, struct file *file, struct bio_v
 	io_ctx->file = file;
 	io_ctx->bvec = bvec;
 	io_ctx->bvec_nr = bvec_nr;
-	io_ctx->pinned_mem = *pinned_mem;
+	io_ctx->mem_table = mem_table;
 	io_ctx->data_size = data_size;
 	io_ctx->user_data = user_data;
 
@@ -1060,7 +975,6 @@ static struct p2p_io_context *new_io_ctx(u32 op, struct file *file, struct bio_v
 	INIT_WORK(&io_ctx->finalize_work, p2p_finalize_io_work);
 #endif
 
-	pinned_mem->pinned = false;
 	return io_ctx;
 }
 
@@ -1170,12 +1084,7 @@ static void p2p_finalize_io_work(struct work_struct *work)
 	dma_rmb();
 	dump_io_ctx_crc32(io_ctx);
 	dump_bvec_content(&io_ctx->bvec[0]);
-	/*
-	 * Registered unpin here (process context). One-shot stays pinned until
-	 * retire; pinned_mem itself is an embedded field and remains valid.
-	 */
-	if (io_ctx->pinned_mem.reg_mem)
-		p2p_unpin_io_mem(&io_ctx->pinned_mem);
+	p2p_unpin_io_mem(io_ctx);
 	p2p_publish_io_done(io_ctx);
 }
 #endif
@@ -1193,14 +1102,7 @@ static void p2p_io_ctx_put(struct p2p_io_context *io_ctx)
 	}
 #endif
 
-	/*
-	 * Registered: drop the percpu_ref on the completion path (safe).
-	 * One-shot: leave pinned until p2p_retire_cq_head so
-	 * hal_kernel_p2p_put_pages never runs in interrupt context.
-	 */
-	if (io_ctx->pinned_mem.reg_mem)
-		p2p_unpin_io_mem(&io_ctx->pinned_mem);
-
+	p2p_unpin_io_mem(io_ctx);
 	p2p_publish_io_done(io_ctx);
 }
 
@@ -1274,20 +1176,16 @@ static int validate_io_param(const struct p2p_io_param *param)
 {
 	if (param->op != P2P_IO_READ && param->op != P2P_IO_WRITE)
 		return -EINVAL;
-	if (param->flags & ~P2P_IO_F_MASK)
+	if (param->flags != P2P_IO_F_REGISTERED_MEM)
 		return -EOPNOTSUPP;
 	if (!param->iov_nr || param->iov_nr > P2P_MAX_IOV)
 		return -EINVAL;
 	if (param->mem_reserved || param->reserved ||
 	    param->reserved2[0] || param->reserved2[1] || param->reserved2[2])
 		return -EINVAL;
-	if (param->flags & P2P_IO_F_REGISTERED_MEM) {
-		if (param->host_pid)
-			return -EINVAL;
-		return param->mem_fd < 0 ? -EBADF : 0;
-	}
-
-	return param->host_pid == task_tgid_vnr(current) ? 0 : -EINVAL;
+	if (param->host_pid)
+		return -EINVAL;
+	return param->mem_fd < 0 ? -EBADF : 0;
 }
 
 /* XFS can keep the data of a realtime file on another device than s_bdev. */
@@ -1502,11 +1400,8 @@ static int p2p_submit_one(struct p2p_batch *batch, struct p2p_io_param *param)
 	if (err)
 		goto put_file;
 
-	if (param->flags & P2P_IO_F_REGISTERED_MEM)
-		err = get_registered_pa_iov(batch, param->mem_fd, iov, param->iov_nr,
-					    data_size, &pinned_iov);
-	else
-		err = get_pa_iov(batch, iov, param->iov_nr, &pinned_iov);
+	err = get_registered_pa_iov(batch, param->mem_fd, iov, param->iov_nr,
+				    data_size, &pinned_iov);
 	if (err)
 		goto put_file;
 
@@ -1521,7 +1416,7 @@ static int p2p_submit_one(struct p2p_batch *batch, struct p2p_io_param *param)
 	if (err)
 		goto unpin;
 
-	io_ctx = new_io_ctx(param->op, file, bvec, bvec_nr, &pinned_iov.pinned_mem,
+	io_ctx = new_io_ctx(param->op, file, bvec, bvec_nr, pinned_iov.mem_table,
 			    data_size, param->user_data);
 	if (IS_ERR(io_ctx)) {
 		err = PTR_ERR(io_ctx);
@@ -1545,7 +1440,7 @@ static int p2p_submit_one(struct p2p_batch *batch, struct p2p_io_param *param)
 	return 0;
 
 unpin:
-	p2p_unpin_io_mem(&pinned_iov.pinned_mem);
+	percpu_ref_put(&pinned_iov.mem_table->io_refs);
 	kvfree(bvec);
 put_file:
 	fput(file);

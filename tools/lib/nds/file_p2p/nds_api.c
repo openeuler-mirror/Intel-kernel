@@ -235,18 +235,14 @@ int nds_io_destroy_ctx(struct nds_io_ctx *ctx)
 
 static int nds_iocb_to_io_param(const struct nds_io_cb *cb, int file_fd, struct p2p_io_param *io)
 {
-	if (cb->opcode > NDS_IO_OP_PWRITE || (cb->rw_flags & ~NDS_IO_F_MASK))
+	if (cb->opcode > NDS_IO_OP_PWRITE || cb->rw_flags != NDS_IO_F_REGISTERED_MEM)
 		return -EOPNOTSUPP;
 
 	if (!cb->iov || !cb->iov_cnt || cb->iov_cnt > NDS_IO_MAX_IOV)
 		return -EINVAL;
 
-	if (cb->rw_flags & NDS_IO_F_REGISTERED_MEM) {
-		if (cb->host_pid)
-			return -EINVAL;
-	} else if (cb->host_pid < 0) {
+	if (cb->host_pid)
 		return -EINVAL;
-	}
 
 	memset(io, 0, sizeof(*io));
 	io->op = (cb->opcode == NDS_IO_OP_PWRITE) ? P2P_IO_WRITE : P2P_IO_READ;
@@ -256,15 +252,8 @@ static int nds_iocb_to_io_param(const struct nds_io_cb *cb, int file_fd, struct 
 	io->iov = (uint64_t)(uintptr_t)cb->iov;
 	io->iov_nr = cb->iov_cnt;
 
-	if (cb->rw_flags & NDS_IO_F_REGISTERED_MEM) {
-		io->flags = P2P_IO_F_REGISTERED_MEM;
-		io->host_pid = 0;
-		io->mem_fd = g_state.book_fd;
-	} else {
-		io->flags = 0;
-		io->host_pid = cb->host_pid ? cb->host_pid : getpid();
-		io->mem_fd = -1;
-	}
+	io->flags = P2P_IO_F_REGISTERED_MEM;
+	io->mem_fd = g_state.book_fd;
 
 	return 0;
 }
